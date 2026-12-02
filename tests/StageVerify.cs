@@ -274,7 +274,20 @@ internal static partial class Verify {
             for(int i=0;i<2;i++)using(var pool=new McpClientPool(Space.Local)) {
                 var registry=new ToolRegistry();pool.AddEnabledAsync(new[]{good,bad},registry,timeout.Token).GetAwaiter().GetResult();
                 var call=registry.ExecuteAsync(new ToolCallRequest {Name="pool__echo",ArgumentsJson="{}"},new ToolContext(),timeout.Token).GetAwaiter().GetResult();
-                if(call.IsError)throw new Exception(call.Content);
+                if(call.IsError) {
+                    string extra="";
+                    try {
+                        string logDir=Diagnostics.LogDirectory();
+                        if(Directory.Exists(logDir)) {
+                            var mcpLines=Directory.GetFiles(logDir,"harness-*.jsonl")
+                                .SelectMany(p=>File.ReadAllLines(p,System.Text.Encoding.UTF8))
+                                .Where(l=>l.Contains("\"mcp."))
+                                .Reverse().Take(8).Reverse().ToArray();
+                            if(mcpLines.Length>0)extra="\nMCP diagnostics:\n"+String.Join("\n",mcpLines);
+                        }
+                    } catch(Exception) {}
+                    throw new Exception(call.Content+extra);
+                }
                 if(i==0)first=call.Content;
                 else Check(first==call.Content&&first.Contains("fixture_pid"),"MCP pool reuses the same stdio process across turns with an unavailable peer");
             }

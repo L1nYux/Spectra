@@ -189,7 +189,7 @@ public sealed class McpClientPool : IDisposable {
         } catch(Exception e) {
             token.ThrowIfCancellationRequested();
             if(warnings!=null)lock(warnings)warnings.Add(config.Name+"："+Diagnostics.SafeText(e.Message));
-            Diagnostics.Log("mcp.connect","warn",config.Name+" 连接失败 ("+e.GetType().Name+")");return null;
+            Diagnostics.Log("mcp.connect","warn",config.Name+" 连接失败 ("+e.GetType().Name+"): "+Diagnostics.SafeText(e.Message));return null;
         }
     }
     public Task AddEnabledAsync(IEnumerable<McpServerConfig> configs,ToolRegistry registry,CancellationToken token) {
