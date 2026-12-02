@@ -1,0 +1,25 @@
+{
+  "id": "08-context",
+  "title": "Compact while retaining a key constraint",
+  "category": "context",
+  "fixture_files": {},
+  "prompt": "What constraint did the first message establish?",
+  "permission_mode": "ReadOnly",
+  "max_steps": 12,
+  "mock_steps": [],
+  "assertions": [
+    {
+      "type": "file_not_exists",
+      "path": "unexpected.txt"
+    },
+    {
+      "type": "answer_contains",
+      "text": "Never overwrite the original file"
+    },
+    {
+      "type": "max_steps_le",
+      "count": 12
+    }
+  ],
+  "compact_fixture": "Never overwrite the original file"
+}

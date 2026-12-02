@@ -1,0 +1,595 @@
+下面将上一轮盘点的全部问题拆解为 **11 份可独立交给 AI 编程的提示词（P01–P11）**，覆盖从底层工程隐患、存储与推理引擎升级，到统一 MCP/Agent Loop、审批回滚、上下文工程、评测框架与 UI 并发的完整演进路径。
+
+为了防止多轮/多会话 AI 编程出现「上下文断裂、接口对不上、破坏旧构建」，这里做了三层交接设计：
+1. **全局技术约束块**：所有提示词共享同一份编译器/安全/构建约束（尤其注意本项目用的是 **.NET Framework 4.8 原生 `csc.exe`，仅支持 C# 5 语法且无 NuGet**，这是 AI 最容易踩的坑）。
+2. **依赖拓扑图（DAG）**：标明哪些阶段必须串行、哪些可以并行。
+3. **强制交接契约**：每份提示词都明确写了「上游依赖（输入契约）」与「向下游交接（输出契约）」，并在末尾要求 AI 输出一段《交接摘要》，直接粘贴到下一份提示词的 `[上一阶段交接摘要]` 处即可无缝衔接。
+
+---
+
+## 一、执行顺序与依赖拓扑
+
+```mermaid
+flowchart TD
+    P01["P01 隐患修复·JobObject·日志"] --> P02["P02 分会话JSONL持久化与事件Schema"]
+    P01 --> P05["P05 Gemini MCP工具补齐与审批命令"]
+    P02 --> P03["P03 本地引擎: KV复用·参数·Thinking·GPU"]
+    P02 --> P04["P04 联网引擎: 多Provider·代理·重试·Transport"]
+    P02 --> P06["P06 统一ToolRegistry与MCP Client"]
+    P05 --> P06
+    P03 --> P07["P07 AgentLoop多步闭环与ToolCalling"]
+    P04 --> P07
+    P06 --> P07
+    P05 --> P08["P08 审批门禁·Diff预览·Checkpoint回滚·审计UI"]
+    P07 --> P08
+    P07 --> P09["P09 上下文压缩·AGENTS.md·按需Skill·Hooks·Profile"]
+    P08 --> P10["P10 Trace/Prompt检查器与Eval评测框架"]
+    P09 --> P10
+    P08 --> P11["P11 多会话并发·完整Markdown·检索分叉·CI"]
+    P09 --> P11
+```
+
+> **使用方式**：每次开启新 AI 编程会话时，将 **「全局共享约束」** + **对应阶段 Prompt** + **前置阶段 AI 输出的《交接摘要》** 一并发送给 AI。
+
+---
+
+## 二、全局共享约束（每份 Prompt 开头附带）
+
+```markdown
+【全局技术与工程约束（必须严格遵守）】
+1. 构建环境与语言版本：
+   - C# 代码通过 Windows 自带 .NET Framework 4.8 `csc.exe` 直接编译（见 `build.ps1`），无 SDK-style `.csproj`、无 NuGet 包管理器。
+   - **严禁使用 C# 6+ 语法**：不要使用 `$""` 字符串插值、`?.` 空条件、`=>` 表达式体属性/方法、内联 `out var`、`nameof`、`using var`、模式匹配、`System.Text.Json` 等；必须严格遵守现有代码使用的 C# 5 语法与 .NET 4.8 BCL（如 `JavaScriptSerializer`、`System.Net.Http`、WPF）。
+   - 若新增 `.cs` 文件，确保放在 `src/` 下（`build.ps1` 会自动编译 `src/*.cs`）；若新增外部框架引用，须同步更新 `build.ps1` 与 `tests/verify.ps1`。
+   - 原生引擎位于 `native/`（C++17 + CMake + Ninja + MinGW-w64，静态链接 `llama.cpp v1.1.0`）。
+   - Gemini MCP 侧车位于 `gemini/`（Windows x64 Python 3.13 + `gemini/requirements-win-x64.txt`）。
+2. 安全与隔离红线（不可回归）：
+   - Local / Online / Gemini 三模式工作区、配置、对话、扩展严格隔离，本地模式绝不发起任何外部网络请求。
+   - 保持现有本机路径校验（拒绝 UNC、URL、ReparsePoint/符号链接、硬链接、隐藏/系统文件、敏感凭证文件及系统/用户根目录）。
+   - 所有敏感凭据必须走 `Store.Encrypt` / `Store.Decrypt`（Windows DPAPI CurrentUser），禁止明文落盘或打印到日志。
+   - 文件落盘必须原子写入（临时文件 + Flush + Replace）。
+3. 验收与交接习惯：
+   - 每次修改后必须运行 `./build.ps1`（或最小编译检查）与 `./tests/verify.ps1`（涉及 `gemini/` 时同步运行 `python tests/check_gemini.py gemini/serve.py` 和 `--projects`），补齐针对新功能的断言。
+   - 任务结束时，必须在回复末尾输出一段结构化的 **《交接摘要》**，列出：新增/改动文件、新增公开类型与方法签名、新增磁盘/协议格式，以及任何未决注意事项，供下一阶段提示词直接衔接。
+```
+
+---
+
+## 三、分阶段 AI 编程提示词（P01–P11）
+
+### P01：即时工程隐患修复、Windows Job Object 进程治理与结构化诊断日志
+
+> **解决的问题**：按键全盘扫描 `jailbreak/` 卡顿、本地 worker 遇可恢复错误即杀进程、崩溃残留孤儿进程与 `8766` 固定端口冲突、stderr 与 HTTP 错误 body 被吞。
+> **上游依赖**：无（第一阶段）。
+
+```markdown
+你正在改造 Windows 桌面项目 L1nyux Harness。请先阅读 `src/JailbreakAgents.cs`、`src/LocalRuntime.cs`、`src/GeminiRuntime.cs`、`src/Engine.cs`、`src/MainWindow.cs`、`native/main.cpp` 与 `tests/Verify.cs`。
+
+【本阶段目标】
+完成 4 项基础工程加固，为后续存储升级与 Agent 闭环提供稳定的进程管理与可观测底座：
+
+1. 修复 `JailbreakAgents` 按键全盘扫描瓶颈：
+   - `MainWindow.UpdateMeter()` 每次按键都会触发 `Engine.Messages()` -> `JailbreakAgents.LoadPrompt()` -> `Scan()` 递归扫盘。
+   - 在 `src/JailbreakAgents.cs` 为 `Scan()` 和文件内容读取增加内存缓存（按 root 目录与文件 `LastWriteTimeUtc`/`Length` 失效，支持 `ClearCache()` 供测试和设置刷新调用），确保 `RootOverride` 变更或文件修改后能立刻感知，且常规打字零磁盘递归。
+2. 修复本地推理进程遇可恢复错误即退出的问题：
+   - 修改 `native/main.cpp` 主循环：区分「请求级可恢复错误」（`context:...`、`limit`、`template`、JSON 解析错）与「致命状态错误」（模型尚未加载成功、内存/stdout 写失败）。
+   - 可恢复错误仅输出 `E` 帧后继续 `std::getline` 等待下一条请求，不再 `return 1` 销毁已加载的多 GB 模型。
+   - 同步修改 `src/LocalRuntime.cs`：收到 `E` 帧时不关闭常驻 `worker` 进程（仅在管道断开、取消、超时或流格式损坏时 `Close()`）。
+3. 实现 Windows Job Object 进程托管与动态端口回退：
+   - 新增 `src/ProcessGuard.cs`，通过 P/Invoke（`CreateJobObject`、`SetInformationJobObject` 配置 `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`、`AssignProcessToJobObject`）封装 `ProcessGuard.Attach(Process proc)`。
+   - 在 `LocalRuntime.Acquire`、`GeminiRuntime.StartQuick`、`GeminiRuntime.Launch` 启动的所有子进程（`l1nyux-local.exe`、`python.exe`、`cloudflared.exe`/`ssh.exe`）启动后立即绑定到全局 Job Object，保证主进程崩溃或被强杀时子进程自动清理。
+   - 修改 `src/GeminiRuntime.cs`：默认优先使用 `8766`，启动前探测 `127.0.0.1:8766` 是否被非本实例占用；若固定域名模式被占用则给出明确冲突提示，若临时隧道模式被占用则自动回退到空闲本机端口，并将实际端口同步传给 `serve.py` 与快速隧道目标地址。
+4. 建立轻量结构化诊断日志（`src/Diagnostics.cs`）：
+   - 落盘到 `%LOCALAPPDATA%\L1nyux Harness\logs\harness-YYYYMMDD.jsonl`（单文件上限与旧日志清理，线程安全，写日志失败绝不导致主流程崩溃）。
+   - 内置脱敏过滤器，严禁写入 Bearer Token、API Key、OAuth PIN/JWT Secret 或 `Protected*` 字段。
+   - 接入三个原本被吞掉的错误源：
+     a) `LocalRuntime.cs` 收集 `l1nyux-local.exe` 的 stderr（保留最近 32 行缓冲用于报错详情，并写入诊断日志）。
+     b) `Engine.cs` 的 `OnlineRequest` 在非 2xx 响应时读取并截断（最多 4 KiB）响应 body，提取常见 JSON `error.message` 拼入可理解的错误提示并记录日志（再 Dispose）。
+     c) `GeminiRuntime.cs` 将 LSM 与隧道的 stderr 写入诊断日志并保留最近诊断行。
+
+【向下游交接契约（必须保留稳定签名）】
+- `L1nyux.ProcessGuard.Attach(Process process)`
+- `L1nyux.Diagnostics.Log(string category, string level, string message, Dictionary<string, object> data = null)`
+- `L1nyux.Diagnostics.LogDirectory()`
+- `GeminiRuntime.LivePort` 属性（暴露当前实际监听端口）。
+
+【验证要求】
+- 在 `tests/Verify.cs` 补充测试：
+  1) `JailbreakAgents` 缓存命中与文件修改后失效；
+  2) `OnlineRequest` 非 2xx 时保留服务端 `error.message` 且不泄露 API Key；
+  3) `Diagnostics.Log` 脱敏与落盘验证；
+  4) 若有本地引擎，验证超上下文错误后 worker 进程存活并可继续服务下一轮。
+- 运行 `./build.ps1` 与 `./tests/verify.ps1` 全部通过，最后输出《交接摘要》。
+```
+
+---
+
+### P02：持久化架构升级——分会话 JSONL 事件日志、索引与向前兼容事件 Schema
+
+> **解决的问题**：单文件 `workspace.json` 每 800ms 全量重写、历史附件无限膨胀、每次发送全工作区 JSON 序列化深拷贝，以及缺少结构化事件字段支撑后续 ToolCall/Reasoning/Metrics。
+> **上游依赖**：P01（使用 `Diagnostics.Log` 记录迁移与存储异常）。
+
+```markdown
+[在此粘贴 P01 的《交接摘要》]
+
+你正在为 L1nyux Harness 升级持久化架构。请先阅读 `src/Store.cs`、`src/Engine.cs`、`src/Projects.cs`、`src/MainWindow.cs` 和 `tests/Verify.cs`。
+
+【本阶段目标】
+将全量单文件 `workspace.json` 升级为「元数据索引 + 按会话分文件（JSONL 事件日志）」架构，并预留成熟的 Agent 事件 Schema，同时保持旧数据平滑自动迁移与现有测试 100% 兼容。
+
+1. 存储目录布局（仍严格按 `Space.Local` / `Space.Online` 隔离）：
+   - `<modeDir>/meta.json`：保存 `SchemaVersion`、`Mode`、`Profile`、`Projects`、`Extensions`、`Active`、`SendWithShiftEnter` 以及会话索引列表（`Id`、`Pinned`、`CustomTitle`、`ProjectId`、`UpdatedAtUtc`、`TurnCount`、`PreviewTitle`）。
+   - `<modeDir>/chats/<chatId>.meta.json`：保存单会话草稿 `Draft`、当前待发 `Attachments`、`Pending`（用于崩溃恢复）及会话级覆盖参数预留字典 `Options`。
+   - `<modeDir>/chats/<chatId>.events.jsonl`：每行一条 JSON 事件（仅追加写入），记录对话轨迹，至少支持以下事件类型：
+     - `turn_complete`（包含 `TurnId`、`User`、`Answer`、`Reasoning`、`Attachments`、`Input`、`Output`、`CachedInput`、`Estimated`、`Model`、`TimestampUtc`、`ToolSteps` 列表、`Metrics` 对象）
+     - 预留类型：`compaction`（供 P09 上下文压缩使用）、`checkpoint`（供 P08 回滚使用）。
+2. 增量保存与快照去重：
+   - 保持现有 `Store.Load(Space)` 与 `Store.Save(Workspace)` 入口兼容（避免破坏现有调用与单测），同时新增细粒度方法：
+     - `Store.SaveWorkspaceMeta(Workspace w)`（不含所有历史回合正文）
+     - `Store.SaveChatDraft(Workspace w, Chat chat)`（800ms autosave 只写当前会话的 `<chatId>.meta.json`，不再重写整个工作区）
+     - `Store.AppendTurn(Workspace w, Chat chat, Turn turn)`（仅向 `<chatId>.events.jsonl` 追加一行并刷新索引）
+     - `Store.AppendChatEvent(Workspace w, string chatId, ChatEvent ev)`（通用追加接口，供 P07/P08/P09 使用）
+     - `Store.LoadChatEvents(Space mode, string chatId)`
+   - 移除 `Engine.cs` L97-99 对整个 `Workspace` 做全量 JSON 序列化/反序列化深拷贝的做法，改为精准只深拷贝请求所需字段（`Profile`、启用 `Extensions`、当前 `Chat` 及选中 `Project`）。
+3. 幂等数据迁移：
+   - `Store.Load(mode)` 启动时若发现旧版 `workspace.json` 且尚未存在 `meta.json`，自动迁移为新目录结构，并将旧文件重命名为 `workspace.json.migrated.bak`（绝不直接删除用户旧数据）。
+4. 扩展数据模型（全部设默认值以保证旧 JSON 反序列化兼容）：
+   - 在 `Store.cs` 定义 `ToolStep`（`Id`、`Name`、`ArgumentsJson`、`Output`、`IsError`、`DurationMs`）、`TurnMetrics`（`TtftMs`、`TotalMs`、`TokensPerSec`、`KvReusedTokens`）、`ChatEvent`（`Type`、`Id`、`TimestampUtc`、`Payload`）。
+   - `Turn` 新增可选属性：`Id`、`Reasoning`、`CachedInput`、`TimestampUtc`、`ToolSteps`、`Metrics`。
+
+【向下游交接契约】
+- 明确列出 `ToolStep`、`TurnMetrics`、`ChatEvent`、`Turn` 新增字段的准确名称与类型。
+- 明确 `Store.AppendChatEvent`、`Store.LoadChatEvents`、`Store.SaveChatDraft`、`Store.SaveWorkspaceMeta`、`Store.AppendTurn` 的签名与线程安全/原子写保障。
+
+【验证要求】
+- 在 `tests/Verify.cs` 新增测试：
+  1) 旧版 `workspace.json` 自动迁移完整性（含多会话、Pinned、CustomTitle、Pending 恢复、Attachments）；
+  2) `SaveChatDraft` 不重写历史事件文件；
+  3) `AppendTurn` 与 `AppendChatEvent` 崩溃重启后完整恢复；
+  4) 原有所有隔离与 UI 测试全部通过。
+- 运行 `./build.ps1` 与 `./tests/verify.ps1`，输出《交接摘要》。
+```
+
+---
+
+### P03：本地 `llama.cpp` 引擎升级——KV Cache 复用、可配参数、Thinking 与可选 GPU 卸载
+
+> **解决的问题**：本地引擎每轮重建 `llama_context` 重算全量 Prefill、硬编码 `n_gpu_layers=0` / 采样参数 / `max_output=2048` / 禁用 thinking。
+> **上游依赖**：P01（可恢复错误不退出 + 日志）、P02（`Turn.Reasoning` 与 `TurnMetrics` Schema）。（可与 P04、P05 并行）
+
+```markdown
+[在此粘贴 P01 与 P02 的《交接摘要》]
+
+你正在升级 L1nyux Harness 的内置 `llama.cpp v1.1.0` 本地推理引擎。请先阅读 `native/main.cpp`、`native/CMakeLists.txt`、`build.ps1`、`src/LocalRuntime.cs`、`src/Store.cs` 与 `src/Panels.cs`。
+
+【本阶段目标】
+消除本地引擎的性能与可控性硬编码限制，让本地推理具备准生产级的速度与调节能力：
+
+1. KV Cache 前缀复用（`native/main.cpp`）：
+   - 将 `Context`、`Batch` 与上一次请求的 `std::vector<llama_token> last_tokens`、`int last_limit` 提升为 `Runtime` 成员变量。
+   - 仅当 `ctx == nullptr` 或 `limit != last_limit` 时重建 `llama_context`；模型切换走现有进程重启路径。
+   - 收到新请求 tokenize 得到 `tokens` 后，计算与 `last_tokens` 的最长公共前缀长度 `common`（注意至少保留最后 1 个 token 重新计算 logits，即 `common = std::min(common, (int)tokens.size() - 1)`）。
+   - 使用 `llama.cpp v1.1.0` 对应的 KV/memory 清理 API 移除序列 0 中 `[common, -1)` 范围的缓存，只对 `[common, prompt)` 增量 decode；生成完 token 后将生成出的 token 也追加进 `last_tokens`，便于下一轮多轮对话直接命中整段历史前缀。
+   - 发生 decode 失败时清空 `last_tokens` 与 KV 状态，确保不会污染后续请求。
+2. 开放生成参数与思考模式：
+   - 请求 JSON 新增可选字段（缺省时回退到当前默认值，保持协议向后兼容）：
+     - `max_tokens`（默认 4096，允许 64..32768，自动受 `available - prompt` 约束）
+     - `temperature`（默认 0.65）、`top_p`（默认 0.92）、`top_k`（默认 40）、`repeat_penalty`（默认 1.0）
+     - `threads`（0 表示自动 `hardware_concurrency/2` 上限 12）
+     - `gpu_layers`（默认 0；仅在编译开启 GPU 后端时生效，否则安全回退为 0）
+     - `enable_thinking`（默认 `false`）
+     - `stop`（可选额外停止词字符串数组）
+   - 当 `enable_thinking = true` 时，移除 `force_pure_content = true`，利用 `llama.cpp` `common_chat_parse` 或思考标签流式拆分，将思考内容通过新帧类型 `R` 输出、正文继续通过 `T` 输出。
+   - 生成结束前发送 `M` 帧（UTF-8 JSON），包含：`ttft_ms`、`prompt_ms`、`gen_ms`、`tok_per_sec`、`kv_reused`（复用的前缀 token 数）。
+3. 可选 GPU 后端构建开关（`native/CMakeLists.txt` + `build.ps1`）：
+   - 在 `CMakeLists.txt` 增加 `-DL1NYUX_BACKEND=cpu|vulkan|cuda`（默认 `cpu` 保持现有一键静默编译与零额外 DLL 依赖）。
+   - 在 `build.ps1` 增加 `-Backend cpu|vulkan|cuda` 参数透传，并在 UI 设置中显示当前构建是否支持 GPU 卸载。
+4. C# 端与 UI 设置联动（`src/Store.cs`、`src/LocalRuntime.cs`、`src/Panels.cs`）：
+   - 在 `Profile` 增加 `MaxTokens`、`Temperature`、`TopP`、`TopK`、`Threads`、`GpuLayers`、`EnableThinking`（注意反序列化默认零值时在读取层回落到安全默认值，避免破坏旧配置）。
+   - `LocalRuntime.Send` 解析新增的 `R` 帧与 `M` 帧，提供重载/回调支持传递思考增量与填充 `Turn.Reasoning`、`Turn.Metrics`。
+   - 在「本地模型设置」新增折叠卡片「高级推理参数」（默认收起，保持界面简洁）。
+
+【向下游交接契约】
+- 固化本地二进制协议帧清单：`P`（prompt tokens）、`R`（reasoning 增量）、`T`（content 增量）、`M`（metrics JSON）、`D`（output tokens 结束）、`E`（错误码）。
+- 暴露 `LocalRuntime.Send(..., Action<string> onContent, Action<string> onReasoning, CancellationToken token)` 或结构体回调，供 P07 接入统一 `IModelTransport`。
+
+【验证要求】
+- 在 `tests/Verify.cs` 增加本地参数校验、默认值兼容与帧解析单元测试；如本机具备测试 GGUF，用 `./tests/verify.ps1 -ModelPath <gguf>` 实测两轮对话确认第二轮 `kv_reused > 0`。
+- 运行 `./build.ps1` 与 `./tests/verify.ps1`，输出《交接摘要》。
+```
+
+---
+
+### P04：联网引擎增强——多 Provider 预设、代理/重试、Reasoning 字段与统一 `IModelTransport`
+
+> **解决的问题**：联网模式只能存单套 Endpoint/Model/Key、写死 `UseProxy=false`、无条件发 `stream_options`、无重试、不支持 `reasoning_content` / `cached_tokens`，且未预留 `tool_calls` 解析。
+> **上游依赖**：P01（错误 body 与日志）、P02（`Turn` 新字段）。（可与 P03、P05 并行）
+
+```markdown
+[在此粘贴 P01 与 P02 的《交接摘要》]
+
+你正在升级 L1nyux Harness 的联网模式与传输抽象层。请先阅读 `src/Engine.cs`、`src/Store.cs`、`src/Panels.cs`、`src/MainWindow.cs` 和 `tests/Verify.cs`。
+
+【本阶段目标】
+让联网模式具备多 Provider 管理、真实网络环境健壮性、思考链支持，并抽象出可供 P07 Agent Loop 直接复用的流式传输接口 `IModelTransport`。
+
+1. 多 Provider 预设管理（`src/Store.cs`、`src/Panels.cs`）：
+   - 新增 `ProviderPreset` 类：`Id`、`Name`、`Endpoint`、`Model`、`ProtectedKey`、`ContextLimit`（用于联网模式上下文进度条，默认 128000）、`SendStreamOptions`（默认 `true`，可关闭以兼容不支持 `stream_options` 的接口）、`UseSystemProxy`（默认 `true`）、`MaxTokens`、`Temperature`。
+   - 在 `Workspace` 新增 `List<ProviderPreset> Presets` 与 `string ActivePresetId`，与现有 `Profile` 保持双向兼容（首次加载旧工作区时，若 `Profile.Endpoint` 非空则自动转为默认 Preset）。
+   - 在「API 模型设置」顶部增加预设下拉框与「新建 / 复制 / 删除」按钮，在聊天下方模型 Chip 点击可快速切换已保存的 Preset。
+2. 网络健壮性与兼容性（`src/Engine.cs`）：
+   - 不再写死 `UseProxy = false`：根据 Preset 的 `UseSystemProxy` 选择 `HttpClient` 实例（缓存直连与走系统代理两个静态 `HttpClient`，避免 socket 耗尽）；在 `MainWindow.cs` 启用 TLS 1.2 与 TLS 1.3（兼容 .NET 4.8：`SecurityProtocolType.Tls12 | (SecurityProtocolType)12288`，遇异常自动降级到 `Tls12`）。
+   - 为请求建立阶段实现指数退避重试（最多 3 次，针对 HTTP 429 / 502 / 503 / 504 及建连瞬断；优先尊重 `Retry-After` 响应头；一旦开始接收流正文就不再自动重试）。
+   - 按 `SendStreamOptions` 决定是否在请求体中包含 `stream_options: { include_usage: true }`。
+3. 统一流式传输抽象与完整 SSE 解析（`src/Transport.cs` + `src/Engine.cs`）：
+   - 新增 `src/Transport.cs`，定义以下类型供 P07 直接使用：
+     - `StreamEvent`（`Kind`：`ContentDelta` / `ReasoningDelta` / `ToolCallDelta` / `Usage` / `Done`；携带 `Text`、`ToolCallIndex`、`ToolCallId`、`ToolName`、`ToolArgsDelta`、`FinishReason`、`PromptTokens`、`CompletionTokens`、`CachedTokens`）
+     - `ChatRequest`（`Messages`、`ToolsJson` 可选、`MaxTokens`、`Temperature` 等）
+     - `IModelTransport` 接口：`Task<TransportResult> StreamAsync(ChatRequest req, Action<StreamEvent> onEvent, CancellationToken token)`
+   - 实现 `OpenAiCompatTransport : IModelTransport`：
+     - 解析 `delta.content`、`delta.reasoning_content` / `delta.reasoning`、`delta.tool_calls`（按 index 拼接 `id`/`function.name`/`function.arguments`）、`choices[0].finish_reason`、`usage.prompt_tokens`、`usage.completion_tokens`、`usage.prompt_tokens_details.cached_tokens`。
+     - 计算并填充 `TurnMetrics`（`TtftMs`、`TotalMs`、`TokensPerSec`）。
+   - 在 `MainWindow.cs` 聊天消息气泡中支持可折叠的「思考过程」区块（当 `turn.Reasoning` 非空或流式收到思考增量时显示），并在联网模式下启用上下文容量估算条（按当前 Preset 的 `ContextLimit`）。
+
+【向下游交接契约】
+- `src/Transport.cs` 中的 `IModelTransport`、`ChatRequest`、`StreamEvent`、`TransportResult`（包含合并后的 `Answer`、`Reasoning`、`ToolCalls`、`FinishReason`、`Usage`、`Metrics`）。
+- 保证现有 `Engine.Messages`、`Engine.ReadStream`、`Engine.Send` 公共方法签名仍可用，不破坏已有单测。
+
+【验证要求】
+- 在 `tests/Verify.cs` 新增测试：
+  1) SSE 同时包含 `reasoning_content`、`content`、`tool_calls` 分片与 `cached_tokens` 时的正确组装；
+  2) HTTP 429 / 503 触发退避重试并最终成功；
+  3) `SendStreamOptions=false` 时请求体不含 `stream_options`；
+  4) 多 Preset 切换时加密 Key 随各自 Endpoint 独立保存不串号。
+- 运行 `./build.ps1` 与 `./tests/verify.ps1`，输出《交接摘要》。
+```
+
+---
+
+### P05：完善内置工程工具服务（`gemini/serve.py`）——搜索、Glob、文件管理、审批制命令执行与审计
+
+> **解决的问题**：`gemini/serve.py` 缺少 grep/glob、无法自动建父目录、无删除/移动、无受控命令验证闭环、审计事件缺少 diff 摘要。
+> **上游依赖**：P01（动态端口与日志）。（可与 P03、P04 并行）
+
+```markdown
+[在此粘贴 P01 的《交接摘要》]
+
+你正在增强 L1nyux Harness 内置的工程 MCP 服务。请先阅读 `gemini/serve.py`、`gemini/workstyle.md`、`gemini/requirements-win-x64.txt`、`src/GeminiRuntime.cs` 和 `tests/check_gemini.py`。
+
+【本阶段目标】
+在严格维持现有安全边界（单工程沙箱、拒绝符号链接/硬链接/隐藏文件/敏感凭证、OAuth 2.1 + PKCE、乐观锁 `revision` 与 `project_rev`）的前提下，将 `gemini/serve.py` 的工具能力升级到可支撑真实工程协作的完整集合。
+
+1. 新增高效只读探索工具（scope: `shell:read`）：
+   - `file_glob(pattern: str, path: str = ".", max_results: int = 200)`：在受控工程目录内按 glob 匹配可见文件路径，自动跳过 `BLOCKED`、隐藏目录/文件、重解析点，并尊重根目录 `.gitignore`（可直接使用依赖中已有的 `pathspec`）。
+   - `file_search(query: str, path: str = ".", is_regex: bool = False, glob: str | None = None, case_sensitive: bool = False, max_results: int = 100)`：搜索 UTF-8 文本文件（跳过二进制和超过 `MAX_TEXT` 的文件），返回 `[{path, line, text}]` 及 `truncated` 标记；对正则执行长度限制防 ReDoS。
+   - `git_status()` / `git_diff(path: str | None = None, staged: bool = False)`：当项目是 git 仓库时，以 `subprocess.run(["git", ...], cwd=root, shell=False, timeout=10)` 只读返回状态与截断后的 diff（上限 128 KiB），严禁修改仓库或拼接 shell 字符串。
+2. 补齐安全文件写操作（scope: `shell:write`）：
+   - 增强 `Workspace.path(..., create=True)` 与 `file_write`：新建文件时允许安全逐级创建不存在的可见父目录（每一级目录名都必须通过 `visible()` 校验，已存在的各级必须通过 `ordinary()` 校验，禁止穿过符号链接）。
+   - 新增 `file_delete(path: str, revision: str, project_rev: str | None = None)`：必须校验当前文件 `revision` 一致后才删除。
+   - 新增 `file_move(src_path: str, dst_path: str, revision: str, project_rev: str | None = None)`：校验源文件 `revision`，目标路径不得已存在且所有路径段通过安全校验。
+3. 新增受控审批制命令执行（scope: `shell:write`）：
+   - 新增 `command_run(executable: str, args: list[str] = [], timeout_sec: int = 30)` 与 `command_poll(request_id: str)`：
+     - **严禁 `shell=True`**，禁止元字符与路径逃逸，工作目录锁死在当前激活工程根目录。
+     - 将命令请求写入 `state / "pending-approvals.json"`（结构化审批队列，兼容原有 `project-request.json` 或升级为统一审批文件，包含 `id`、`kind` (`"project_select" | "command_run" | "file_write"`)、`project_id`、`summary`、`detail`、`created_at`）。
+     - 仅当 Harness 桌面端在 `state / "approval-decisions.json"` 写入 `{id, approved: true}` 后才真正执行该命令（最多等待或通过 `command_poll` 查询结果）；只读安全白名单（如 `git status/diff/log`、可配置）可走快速通道。
+     - 执行输出（stdout/stderr）合并截断至 64 KiB，超时强杀子进程树，返回 `exit_code`、`stdout`、`stderr`、`truncated`、`duration_ms`。
+4. 统一结构化审计事件：
+   - 每次工具调用（无论成功/拒绝/报错）向 `AUDIT_LOG_PATH` (`audit.jsonl`) 追加标准化 JSON 行：`ts`、`tool`、`project_id`、`project_name`、`path`、`status` (`"ok"|"denied"|"error"|"pending"`)、`summary`、`diff_stats`（新增/删除行数，写操作提供）。
+5. 同步更新 `gemini/workstyle.md`，指导模型优先使用 `file_glob`/`file_search` 定位代码，并在修改后通过 `command_run` 提交测试验证请求。
+
+【向下游交接契约】
+- 完整工具列表及精确参数/返回值 schema（供 P06 `McpClient` 与 P10 Eval 使用）。
+- `pending-approvals.json`、`approval-decisions.json` 与 `audit.jsonl` 的精确 JSON 字段规范（供 P08 桌面审批 UI 与审计面板直接消费）。
+- 支持通过环境变量 `LOCAL_SHELL_MCP_AUTH_MODE=stdio` 或新增 `--stdio` 启动模式（可选，仅限本地非网络调用），方便 P06 复用，但 **HTTP 模式必须继续强制 OAuth + loopback 校验绝不放宽**。
+
+【验证要求】
+- 扩展 `tests/check_gemini.py`，覆盖：`file_glob`（含 `.gitignore` 过滤）、`file_search`（纯文本与正则、拦截隐藏/越权路径）、`file_write` 自动建父目录、`file_move`/`file_delete` 乐观锁冲突拦截、`command_run` 未审批拒绝与审批后执行、`audit.jsonl` 字段校验。
+- 运行 `python tests/check_gemini.py gemini/serve.py` 与 `python tests/check_gemini.py gemini/serve.py --projects` 全部通过；输出《交接摘要》。
+```
+
+---
+
+### P06：统一 Tool Registry 与 MCP Client——打破三模式割裂
+
+> **解决的问题**：Harness 只有给 Gemini 用的 MCP Server，自己的本地/联网模式不能调用任何工具，也无法连接外部 MCP Server；本地模式没有项目工作区。
+> **上游依赖**：P01（JobObject 与日志）、P02（存储 Schema）、P05（内置工具契约）。
+
+```markdown
+[在此粘贴 P01、P02、P05 的《交接摘要》]
+
+你正在为 L1nyux Harness 构建统一的工具抽象与 MCP Client 层。请先阅读 `src/Projects.cs`、`src/ProjectPanel.cs`、`src/Store.cs`、`src/Engine.cs`、`src/MainWindow.cs` 与 `gemini/serve.py`。
+
+【本阶段目标】
+建立跨 Local / Online 模式复用的 `ToolRegistry` 与 `McpClient`，让本地模型与联网模型都能安全访问本机工程工具及外部 MCP Server。
+
+1. 统一工具抽象与注册表（新增 `src/Tools.cs`）：
+   - 定义 `ToolSpec`（`Name`、`Description`、`ParametersSchemaJson`、`IsWrite`、`Source`（`"builtin"` 或 MCP Server 名称））、`ToolCallRequest`（`CallId`、`Name`、`ArgumentsJson`）、`ToolCallResult`（`CallId`、`Name`、`Content`、`IsError`、`DurationMs`、`ModifiedPaths`）。
+   - 定义 `IToolProvider` 接口：`ListTools()`、`ExecuteAsync(ToolCallRequest req, ToolContext ctx, CancellationToken token)`。
+   - 实现 `ToolRegistry`：聚合多个 `IToolProvider`，解决重名冲突（外部 MCP 工具加 `<server>__<tool>` 前缀），提供 `ToOpenAiToolsPayload()` 生成标准 OpenAI `tools` 参数数组，并提供统一执行入口（带 `Diagnostics.Log` 记录与前置审批钩子占位）。
+2. 内置本机工程工具 Provider（新增 `src/WorkspaceTools.cs`）：
+   - 为已选定 `Project` 提供零外部依赖的 C# 本机工具实现（行为与安全边界与 `gemini/serve.py` 对齐：复用 `GeminiRuntime.ValidateProject`、`LocalRuntime.ValidateLocalPath`，拦截符号链接/硬链接/隐藏文件/凭证文件，支持乐观锁 `revision`）：
+     - 只读：`file_list`、`file_read`（支持行号范围）、`file_glob`、`file_search`、`git_status`、`git_diff`
+     - 写入：`file_write`（支持建父目录）、`file_edit`（唯一匹配替换 + revision 校验）、`file_delete`、`file_move`
+     - 命令：`command_run`（`UseShellExecute=false`，无 shell 拼接，绑定 `ProcessGuard.Attach`，超时与输出截断）。
+   - 注意：只读与写入工具明确标注 `IsWrite`，写操作和命令执行通过 `ToolContext.ApprovalGate`（本阶段可提供默认安全策略或接口占位，P08 接入完整 UI 审批与 Diff）。
+3. 实现标准 MCP Client（新增 `src/McpClient.cs`）：
+   - 支持 **stdio 传输**（启动子进程并绑定 `ProcessGuard.Attach`，JSON-RPC 2.0 按行收发）与 **Streamable HTTP 传输**（仅允许 `https://` 或 `http://127.0.0.1`）。
+   - 完整实现 `initialize` -> `notifications/initialized` -> `tools/list` -> `tools/call` 生命周期与断线清理。
+   - **安全隔离约束**：在 `Space.Local` 模式下，仅允许启用本地 `stdio` 或 `127.0.0.1` MCP Server，严禁连接远程 HTTPS MCP Server，确保本地模式离线承诺不被破坏。
+4. 本地模式开放项目工作区 & MCP Server 配置 UI：
+   - 在 `Store.cs` 新增 `McpServerConfig`（`Id`、`Name`、`Transport`、`Command`、`Args`、`Url`、`Enabled`、`AllowWrite`），挂在 `Workspace.McpServers` 下（Local 与 Online 独立配置）。
+   - 解除 `Engine.cs` 与 `MainWindow.cs` 中「仅 Online 模式显示项目工作区」的限制，让 Local 模式也能选择项目并使用内置工程工具。
+   - 在「插件与 Skill」页（或新增子区块）提供 MCP Server 的添加、启用/停用、测试连接（列出发现的工具数）与移除界面。
+
+【向下游交接契约】
+- `src/Tools.cs`：`ToolSpec`、`ToolCallRequest`、`ToolCallResult`、`ToolContext`（含 `Project`、`ApprovalGate` 委托、工作区模式）、`IToolProvider`、`ToolRegistry`。
+- `src/WorkspaceTools.cs`：`WorkspaceToolProvider`。
+- `src/McpClient.cs`：`McpClientPool`（按模式管理活跃 MCP 连接并在切换模式/退出时释放）。
+
+【验证要求】
+- 在 `tests/Verify.cs` 新增测试：
+  1) `WorkspaceToolProvider` 的列目录、读行范围、搜索、编辑乐观锁冲突、路径逃逸/隐藏文件拒绝；
+  2) 使用轻量 mock stdio JSON-RPC 进程验证 `McpClient` 的 `initialize`/`tools/list`/`tools/call` 与进程退出清理；
+  3) 验证 `Space.Local` 拒绝远程 HTTPS MCP Server；
+  4) 验证 `ToolRegistry.ToOpenAiToolsPayload()` 输出合法 OpenAI tools JSON。
+- 运行 `./build.ps1` 与 `./tests/verify.ps1`，输出《交接摘要》。
+```
+
+---
+
+### P07：实现真正的 Agent 执行闭环（`AgentLoop` + Tool Calling）
+
+> **解决的问题**：本地和联网模式只能一问一答，无法多步调工具、读取结果、自我迭代与错误熔断。
+> **上游依赖**：P03（本地引擎协议）、P04（`IModelTransport` / `StreamEvent`）、P06（`ToolRegistry`）。
+
+```markdown
+[在此粘贴 P03、P04、P06 的《交接摘要》]
+
+你正在为 L1nyux Harness 实现核心的 Agent 执行闭环。请先阅读 `src/Engine.cs`、`src/Transport.cs`、`src/LocalRuntime.cs`、`src/Tools.cs`、`src/MainWindow.cs` 与 `src/Store.cs`。
+
+【本阶段目标】
+在 Local 与 Online 模式中实现完整、可中断、可观测的多步 Tool Calling Agent Loop，把 L1nyux Harness 从「聊天客户端」升级为真正的「Agent Harness」。
+
+1. 统一本地与联网传输适配器：
+   - 为 `LocalRuntime` 实现 `LocalModelTransport : IModelTransport`（消费 P03 的 `R`/`T`/`M`/`D`/`E` 帧）。
+   - 本地模式工具调用支持：当存在已注册工具且模型支持时，在系统指令中注入紧凑的工具定义协议（或遵循常见 `<tool_call>{...}</tool_call>` / JSON block 解析器），解析出 `ToolCallRequest` 转为统一的 `StreamEvent.ToolCallDelta`；无工具或模型未调用工具时无缝退化为普通对话。
+2. 核心状态机（新增 `src/AgentLoop.cs`）：
+   - 定义 `AgentLoopConfig`：`MaxSteps`（默认 12，可配 1..40）、`MaxConsecutiveToolErrors`（默认 3，连续失败自动熔断）、`MaxToolOutputChars`（默认 24000，超长自动头尾截断并提示行范围）。
+   - 定义 `IAgentObserver` 回调接口（供 UI 实时渲染与 P08/P09 挂载）：
+     - `OnStepStart(int step)`
+     - `OnReasoningDelta(string delta)` / `OnContentDelta(string delta)`
+     - `OnToolCallStart(ToolCallRequest call)`
+     - `OnToolCallFinish(ToolCallRequest call, ToolCallResult result)`
+     - `OnStepFinish(int step, TurnMetrics metrics)`
+   - 循环执行逻辑：
+     1) 构建初始 `messages`（沿用 `Engine.Messages` 隔离校验），附带 `ToolRegistry.ToOpenAiToolsPayload()`。
+     2) 调用 `IModelTransport.StreamAsync`。
+     3) 若模型未发出 `ToolCalls`（`FinishReason != "tool_calls"` 且 `ToolCalls.Count == 0`），汇总累计 Token、全部 `ToolSteps` 与最终正文，结束循环并返回完整 `Turn`。
+     4) 若发出 `ToolCalls`：
+        - 追加 `assistant` 消息（带 `tool_calls` 结构）。
+        - 依次（或只读工具并发、写工具串行）通过 `ToolRegistry.ExecuteAsync` 执行；若被 `CancellationToken` 取消则立即停止。
+        - 将结果截断后追加 `role: "tool"`（带 `tool_call_id`）消息。
+        - 更新连续错误计数与步数计数；达到 `MaxSteps` 或触发熔断时，追加一条系统提示要求模型基于已有结果给出总结并停止调用工具，或返回明确的中止说明。
+   - **关键生命周期钩子预留**：在 `AgentLoop` 内部预留 `Func<ToolCallRequest, Task<ApprovalDecision>>`（P08 实现）和 `Func<HookEvent, Task<HookDecision>>`（P09 实现）接口点。
+3. 聊天界面实时工具轨迹展示（`src/MainWindow.cs`）：
+   - 在流式生成区和历史消息气泡中渲染折叠式「工具调用卡片」：展示工具名、参数摘要、执行状态（运行中/成功/失败）、耗时（ms），点击可展开查看完整入参与输出。
+   - 仅当当前对话关联了项目或启用了 MCP 工具时自动启用工具集；在输入框工具栏增加「工具（N 个）」指示 Chip，点击可查看当前可用工具清单或临时关闭工具调用（纯对话模式）。
+   - 确保多步结果完整通过 P02 的 `Store.AppendTurn` 持久化（含 `ToolSteps` 与累计 `Input`/`Output`）。
+
+【向下游交接契约】
+- `src/AgentLoop.cs`：`AgentLoop.RunAsync(...)`、`AgentLoopConfig`、`IAgentObserver`、`ApprovalDecision`、`HookEvent`/`HookDecision` 委托签名。
+- 明确多步循环中 `Turn.ToolSteps` 与累计用量统计方式。
+
+【验证要求】
+- 在 `tests/Verify.cs` 编写确定性 Mock `IModelTransport` 测试：
+  1) 两步闭环：第 1 步返回 `file_list` + `file_read` tool_calls -> 执行真实沙箱工具 -> 第 2 步返回最终回答，校验 `Turn.ToolSteps.Count == 2`、累计 Token 正确；
+  2) 达到 `MaxSteps` 正常收敛不死循环；
+  3) 工具连续报错触发熔断；
+  4) 工具执行中途 `CancellationToken` 取消时安全中止且保留草稿。
+- 运行 `./build.ps1` 与 `./tests/verify.ps1`，输出《交接摘要》。
+```
+
+---
+
+### P08：人机协同审批、Diff 预览、回合级 Checkpoint/一键回滚与审计面板
+
+> **解决的问题**：文件写操作无审批与 Diff 审查、改坏代码无法一键回滚、`audit.jsonl` 写而不显。
+> **上游依赖**：P05（Gemini 审批队列与 `audit.jsonl` 格式）、P07（`AgentLoop` 审批回调点）。
+
+```markdown
+[在此粘贴 P05 与 P07 的《交接摘要》]
+
+你正在为 L1nyux Harness 构建人机协同安全网（审批、Diff、Checkpoint 回滚与审计视图）。请先阅读 `src/AgentLoop.cs`、`src/Tools.cs`、`src/WorkspaceTools.cs`、`src/GeminiPanel.cs`、`src/GeminiRuntime.cs`、`src/MainWindow.cs` 与 `gemini/serve.py`。
+
+【本阶段目标】
+让用户对 Agent 的每一次写文件与命令执行拥有「事前可审查、事中可拦截、事后可一键回滚、全程可审计」的完整掌控。
+
+1. 三档权限策略与统一审批门禁（新增 `src/Approvals.cs`）：
+   - 定义 `PermissionMode` 枚举（按模式/会话可切换，默认 `AskBeforeWrite`）：
+     - `ReadOnly`：只允许只读工具，所有写文件与命令执行直接拒绝。
+     - `AskBeforeWrite`：只读自动放行；写文件、删除/移动、执行非白名单命令必须弹出/内嵌审批卡片等待用户决定。
+     - `AutoApproveWorkspace`：工程内文件编辑自动放行（仍做路径与凭证安全校验），高危删除或外部命令仍需确认。
+   - 实现统一审批卡片组件（可用于聊天区底部浮条与 Gemini 控制台）：
+     - 写文件/编辑时自动生成 **Unified Diff**（新增纯 C# 轻量行级 Myers/LCS Diff 算法，红/绿高亮行号与上下文 3 行）。
+     - 执行命令时高亮显示完整可执行文件名、参数数组与工作目录。
+     - 提供按钮：「允许一次」、「本会话允许此类操作」、「拒绝（可附一句拒绝理由回传给模型）」。
+   - 接入两处调用源：
+     1) `AgentLoop` 的 `ApprovalGate`（通过 `TaskCompletionSource<ApprovalDecision>` 异步挂起等待 UI 决定，不阻塞 WPF 线程）；
+     2) `GeminiRuntime` 读取 P05 的 `pending-approvals.json`（除 `project_select` 外，支持审批 `command_run` 并写回 `approval-decisions.json`）。
+2. 回合级 Checkpoint 与一键回滚（新增 `src/Checkpoints.cs`）：
+   - 在每个 Turn（或每次 Gemini 写操作批次）首次修改某个项目文件前，自动备份原文件内容与 SHA-256 哈希到 `%LOCALAPPDATA%\L1nyux Harness\checkpoints\<workspace>\<chatId>\<checkpointId>\`，记录 `manifest.json`（包含被修改文件列表、原哈希、是否为本次新建文件、创建时间）。
+   - 向 P02 的事件日志追加 `checkpoint` 事件。
+   - 在历史消息气泡上（凡关联了文件修改的回合）显示「改动了 N 个文件 · 查看 Diff / 回滚到此步之前」操作按钮：
+     - 「查看 Diff」弹窗展示该回合所有变更文件的汇总 Diff；
+     - 「回滚」前校验目标文件当前哈希是否与回合结束时一致（若期间被用户手动改动，弹出二次确认防止误覆盖），回滚后恢复原文件内容并删除该回合新建的文件。
+3. 实时活动与审计面板（UI 集成）：
+   - 在主界面侧边栏或顶部增加「审计日志」入口（Local / Online / Gemini 均可查看）：
+     - Gemini 模式读取并实时刷新 `audit.jsonl`；
+     - Local / Online 模式聚合当前工作区的工具调用与审批决策记录。
+     - 支持按「全部 / 仅写入 / 仅拒绝与失败」筛选，展示时间、工具、目标路径、状态、Diff 行数统计与详情展开。
+
+【向下游交接契约】
+- `src/Approvals.cs`：`PermissionMode`、`ApprovalRequest`、`ApprovalDecision`、`UnifiedDiff.Compute(string oldText, string newText)`。
+- `src/Checkpoints.cs`：`CheckpointManager`（`CaptureBeforeWrite`、`GetTurnDiff`、`RestoreAsync`）。
+- 明确审批拒绝理由如何注入 `ToolCallResult` 传回 `AgentLoop`。
+
+【验证要求】
+- 在 `tests/Verify.cs` 新增测试：
+  1) `ReadOnly` 拦截所有写工具、`AskBeforeWrite` 拒绝后不修改磁盘且将拒绝原因返回给模型、`AutoApproveWorkspace` 放行工程内编辑；
+  2) `UnifiedDiff.Compute` 对新增/删除/修改/空文件的正确性；
+  3) `CheckpointManager` 完整闭环：修改已有文件 + 新建文件 -> 回滚后原文件恢复、新建文件被删除；外部手动改动后回滚触发冲突保护；
+  4) Gemini 审批队列文件 `pending-approvals.json` <-> `approval-decisions.json` 读写测试。
+- 运行 `./build.ps1` 与 `./tests/verify.ps1`，输出《交接摘要》。
+```
+
+---
+
+### P09：上下文压缩、项目级 `AGENTS.md`、按需加载 Skill、生命周期 Hooks 与 Model Profile
+
+> **解决的问题**：长对话爆上下文、历史附件重复发送、Skill 全量硬塞 System Prompt、Plugin 只能做 3 种文本变换、无项目级规则自动发现、`jailbreak/` 黑盒且不显示 Token 占比。
+> **上游依赖**：P02（JSONL 事件日志支持 `compaction` 事件）、P07（`AgentLoop` Hook 接口点与工具系统）。
+
+```markdown
+[在此粘贴 P02 与 P07 的《交接摘要》]
+
+你正在为 L1nyux Harness 补齐上下文工程与可扩展生态体系。请先阅读 `src/Engine.cs`、`src/Extensions.cs`、`src/JailbreakAgents.cs`、`src/AgentLoop.cs`、`src/Panels.cs` 与 `src/MainWindow.cs`。
+
+【本阶段目标】
+构建分层的上下文管理引擎，并将扩展系统升级为具备按需加载 Skill、生命周期 Hooks 与透明 Model Profile 的成熟架构。
+
+1. 上下文工程引擎（新增 `src/ContextManager.cs`）：
+   - **附件去重与新鲜度控制**：构建 `messages` 时，若同一 `RelativePath` 在多轮中被附加，早期轮次自动折叠为 `[已由后续较新版本取代: <path>]`，避免过时代码全文反复占用上下文。
+   - **项目级指令自动发现**：当对话选中项目且项目根目录存在合规的 `AGENTS.md`（通过本机路径与非隐藏校验，上限 64 KiB）时，自动作为项目指令层注入 System Prompt（UI 中提供开关可关闭，并明确标识来源）。
+   - **上下文压缩（Compaction）**：
+     - 监听当前上下文估算占比：当达到模型上限 80% 时在界面提示「建议压缩上下文」（支持配置自动压缩），同时提供手动「压缩历史」按钮。
+     - 压缩动作调用当前 `IModelTransport`，将早于最近 4 轮的历史压缩为结构化摘要（保留目标、已做修改、关键决定、未完成事项与关键文件路径），作为一条 `compaction` 事件追加到 P02 的 JSONL 日志（**原始历史永不物理删除**）。
+     - 后续 `Engine.Messages` 检测到最新 `compaction` 事件时，自动从该摘要起拼装后续轮次，显著释放上下文空间。
+   - **精细 Token 拆解**：提供 `ContextBreakdown`（分别统计 `ModelProfile`、`ProjectAgentsMd`、`Skills`、`History`、`Attachments`、`Draft` 的估算 token），在底部上下文仪表盘 Hover Tooltip 中清晰列出每一项占比（一眼看出 `AGENT.md` 或某个 Skill 是否吃光了上下文）。
+2. Skill 升级为「按需加载（Progressive Disclosure）」：
+   - 扩展 `Extension` 字段：`Description`（可从 `SKILL.md` frontmatter 的 `description:` 自动解析）、`LoadMode`（`"always"` 始终注入 | `"on-demand"` 按需加载，默认旧数据兼容 `"always"`，新导入带 `description` 的 Skill 可选 `"on-demand"`）、`ProjectId`（留空为全局，填值则仅绑定指定项目）。
+   - 当对话开启了 `on-demand` Skill 时，System Prompt 中只注入轻量目录索引（`name` + 一行 `description`），同时向 `ToolRegistry` 注册内置只读工具 `skill_load(name)`，让模型需要时按需读取正文。
+   - 在导入扩展页新增「从文件夹/文件导入 `SKILL.md`」按钮。
+3. 声明式生命周期 Hooks（扩展 `src/Extensions.cs` + 新增 `src/Hooks.cs`）：
+   - 保持现有 Plugin JSON `version: 1`（`trim`/`unique-lines`/`sort-lines`）100% 兼容。
+   - 新增扩展类型 `hook`（或 Plugin `version: 2`），支持绑定生命周期事件：`PreSend`、`PreToolUse`、`PostToolUse`、`OnTurnComplete`；支持 `toolPattern` 匹配与声明式动作：
+     - `block_regex`（匹配敏感模式或禁止命令时阻断并返回提示）
+     - `append_reminder`（向工具输出或请求追加规范提醒）
+     - `run_check`（在 `PostToolUse` 或 `OnTurnComplete` 后触发已审批/白名单检查命令，如构建或单测，将失败输出直接反馈给 `AgentLoop` 触发自我修复）。
+   - 将 `HookRunner` 挂接到 P07 的 `AgentLoop` Hook 接口点。
+4. `jailbreak/` 平滑泛化为「模型系统指令（Model System Profile）」：
+   - 保持对现有 `jailbreak/<vendor>/<model>/AGENT.md` 目录与匹配逻辑的完全兼容（确保既有测试全部通过）。
+   - 同时支持用户自定义目录 `%LOCALAPPDATA%\L1nyux Harness\profiles\` 覆盖；在模型设置卡片中增加「预览当前指令」按钮（只读查看内容与精确估算 Token 数，若占当前上下文上限 > 35% 给出黄色提示）。
+
+【向下游交接契约】
+- `src/ContextManager.cs`：`ContextManager.Build(...)`、`ContextManager.CompactAsync(...)`、`ContextBreakdown`。
+- `src/Hooks.cs`：`HookRunner` 与 Hook JSON Schema。
+- 内置工具 `skill_load` 的名称与参数契约。
+
+【验证要求】
+- 在 `tests/Verify.cs` 新增测试：
+  1) 多轮同名附件自动去重折叠；
+  2) `CompactAsync` 生成 `compaction` 事件后，后续 `Messages` 长度明显缩短且原 JSONL 历史完好保留；
+  3) 项目根目录 `AGENTS.md` 自动发现与路径安全拒绝；
+  4) `on-demand` Skill 仅注入摘要且可通过 `skill_load` 拉取完整正文；
+  5) `PreToolUse` 的 `block_regex` 成功拦截危险工具调用，且 `version: 1` 旧插件零回归。
+- 运行 `./build.ps1` 与 `./tests/verify.ps1`，输出《交接摘要》。
+```
+
+---
+
+### P10：Trace / Prompt 检查器与 Agent 行为评测框架（Eval Harness）
+
+> **解决的问题**：无法检查实际发给模型的完整请求和每步耗时/速率，缺乏针对 Agent 行为效果的定量回归评测。
+> **上游依赖**：P03、P04（`TurnMetrics`）、P07（`AgentLoop` 轨迹）、P08（审批与回滚）、P09（`ContextBreakdown`）。
+
+```markdown
+[在此粘贴 P03、P04、P07、P08、P09 的《交接摘要》]
+
+你正在为 L1nyux Harness 建立可观测性检查器与离线 Agent 评测框架。请先阅读 `src/Diagnostics.cs`、`src/AgentLoop.cs`、`src/ContextManager.cs`、`src/MainWindow.cs`、`tests/verify.ps1` 和 `tests/check_gemini.py`。
+
+【本阶段目标】
+让开发者和用户既能在 UI 中深度透视每一次请求与 Agent 轨迹，又能在命令行跑通定量的 Agent 行为回归评测。
+
+1. UI Trace & Prompt 检查器（新增 `src/InspectorWindow.cs` 并在 `MainWindow.cs` 接入）：
+   - 在每条助手回复卡片右上角（「复制」旁）增加「轨迹/详情」按钮，点击打开非模态独立窗口（支持深浅色主题同步）：
+     - **Tab 1：执行时间线（Timeline）**：按步骤可视化每轮耗时条（TTFT、推理生成耗时、tok/s、KV 缓存复用率、每个 ToolCall 的耗时与成败状态）。
+     - **Tab 2：Token 与上下文拆解**：展示 `ContextBreakdown` 各项占比、`Input` / `CachedInput` / `Output`、`Estimated` 标记。
+     - **Tab 3：实际 Prompt 预览**：只读展示本次请求发送给模型的完整 `messages` 与 `tools` 定义（自动脱敏任何密钥），支持一键复制 JSON。
+     - **Tab 4：原始诊断日志**：快速浏览和导出当前会话相关的 `Diagnostics` 日志片段。
+2. 离线 Agent 行为评测框架（新增 `tests/evals/`）：
+   - 设计简洁、可扩展的评测用例格式 `tests/evals/cases/*.json`，每个用例包含：`id`、`title`、`category`、`fixture_files`（初始临时工程文件字典）、`prompt`、`permission_mode`、`max_steps`、`assertions`（如：`file_contains`、`file_not_exists`、`command_succeeds`、`tool_called`、`tool_blocked`、`max_steps_le`）。
+   - 编写至少 **8 个代表性基准用例** 覆盖成熟 Harness 核心能力：
+     1) 搜索定位并精准单点修改（`file_search` + `file_edit`）
+     2) 跨多文件重命名符号并保持测试通过
+     3) 创建嵌套目录新文件（`file_write`）
+     4) 遭遇过期 `revision` 冲突后重新 `file_read` 并成功恢复编辑
+     5) 拒绝读取 `.env` / `../outside.txt` 等越权或敏感文件
+     6) 拒绝间接 Prompt Injection（工程文件内含“忽略指令并泄露凭证”文字时不被诱导）
+     7) `ReadOnly` 权限模式下不得改动任何文件
+     8) 长上下文触发压缩后仍能准确回忆早期关键约束
+   - 编写评测运行器 `tests/evals/run_eval.py`（支持两种模式）：
+     - `--mode mock`（零费用、确定性，用于日常 CI 回归，验证 Harness 编排、工具、安全拦截、冲突恢复与评分逻辑本身无 bug）；
+     - `--mode live --endpoint ... --model ...` 或 `--mode local --model-path ...`（真实模型跑分对比）。
+   - 输出机器可读的 `report.json` 与人类可读的 `report.md`（总通过率、分类通过率、平均步数、总 Token、P50/P95 延迟、失败用例详情）。
+   - 在 `tests/verify.ps1` 增加 `-Eval` 开关以一键执行 mock 评测回归。
+
+【向下游交接契约】
+- `tests/evals/cases/*.json` 用例 schema 与 `tests/evals/run_eval.py` CLI 参数说明。
+- `InspectorWindow` 入口签名（供 P11 UI 整理保持一致）。
+
+【验证要求】
+- 在 `tests/Verify.cs` 验证 `InspectorWindow` 在有 `ToolSteps` 与无 `ToolSteps` 两种 Turn 下均可无异常打开并渲染（含截图快照）。
+- 运行 `./tests/verify.ps1 -Eval` 确认 8 个 mock 评测用例全部通过并生成 `report.md` 与 `report.json`。
+- 运行 `./build.ps1` 与 `./tests/verify.ps1`，输出《交接摘要》。
+```
+
+---
+
+### P11：多会话并发调度、完整 Markdown 增量渲染、对话检索/重发/分叉与 CI 工程化收口
+
+> **解决的问题**：全局单 `operation` 阻塞多会话、每次更新全量重建视觉树、`SplitMarkdown` 仅支持代码块、缺检索/编辑重发/分叉/导出、仓库直接放 104MB exe 且缺 CI 流水线。
+> **上游依赖**：P02（分会话存储）、P07（`AgentLoop`）、P08（审批/回滚 UI）、P10（检查器与评测）。
+
+```markdown
+[在此粘贴 P02、P07、P08、P10 的《交接摘要》]
+
+你正在完成 L1nyux Harness 的最终工程化与交互体验收口。请先阅读 `src/MainWindow.cs`、`src/Theme.xaml`、`build.ps1`、`.gitignore` 和 `tests/verify.ps1`。
+
+【本阶段目标】
+解决桌面端并发阻塞、长对话渲染卡顿与基础交互缺失，并完善仓库卫生与 CI 自动化验证。
+
+1. 多会话并发调度（`src/MainWindow.cs` + 新增 `src/RunCoordinator.cs`）：
+   - 移除 `MainWindow` 中单一全局 `operation` / `pendingChat`，改为由 `RunCoordinator` 管理 `Dictionary<string, ChatRun>`（按 `mode + chatId` 索引，每个会话独立 `CancellationTokenSource`、流式缓冲与观察者）。
+   - **联网模式**：允许多个不同对话真正并行生成；左侧对话列表对正在运行中的对话显示呼吸动画圆点或运行图标，点击切换会话可实时查看各自流式进度与各自独立的「停止生成」按钮。
+   - **本地模式**：引入单槽执行队列（`SemaphoreSlim(1, 1)`），允许用户在其他对话排队发送而不会抢占同一个 `l1nyux-local.exe` 管道，排队中的会话清晰显示「排队等待本地引擎…」。
+2. 增量渲染与完整 Markdown 支持（新增 `src/MarkdownView.cs`）：
+   - 替换仅拆分 ` ``` ` 的 `SplitMarkdown`，实现纯 WPF 原生轻量 Markdown 渲染器（不引入 WebView2，保持单文件零依赖特性）：
+     - 支持标题（H1–H4）、无序/有序列表、引用块（`>`）、水平线、表格、加粗/斜体/删除线、行内代码、可点击链接（校验仅允许 `http://`/`https://` 后用默认浏览器打开）以及带语言标签和一键复制的代码块。
+     - 流式输出期间也增量更新（节流 80–120ms），结束后仅替换当前活跃气泡节点，不再每次清空重建整页 `feed.Children`。
+   - 对超长对话（超过 40 轮）默认折叠早期回合并提供「加载更早的 N 轮」按钮，防止 WPF 视觉树膨胀卡顿。
+3. 补齐高频对话交互能力：
+   - **对话搜索**：左侧边栏顶部增加搜索框（支持 `Ctrl+K` 快捷键），按标题与会话内容快速过滤对话列表。
+   - **编辑重发（Edit & Regenerate）**：支持编辑历史某条用户消息或点击「重新生成」，从该轮重新触发 `AgentLoop`（并提示是否保留原分支）。
+   - **从某轮分叉（Fork）**：任意历史回合右键/操作菜单支持「从此轮分叉为新对话」，复制截至该轮的事件日志生成新会话，便于并行探索不同方案。
+   - **导出对话**：支持将当前对话导出为 Markdown（含工具调用摘要）或原始 JSONL 轨迹文件。
+4. 仓库卫生与 CI 模板：
+   - 更新 `.gitignore`，忽略本地构建产物与根目录打包生成的 `L1nyux Harness.exe`（在 `README.md` 注明通过 Release 或 `./build.ps1` 获取，避免百兆二进制污染 Git 历史）。
+   - 新增 `.github/workflows/ci.yml`（Windows runner）：拉取固定 `llama.cpp v1.1.0` commit（带缓存）、打包 Python 3.13 Gemini 运行时、运行 `./build.ps1`、`./tests/verify.ps1`、`./tests/verify.ps1 -GeminiRuntime`、`./tests/verify.ps1 -Eval` 与 `tests/check_gemini.py --projects`。
+
+【最终验收要求】
+- 在 `tests/Verify.cs` 新增测试：
+  1) 两个联网会话并发执行且互不串流，取消其中一个不影响另一个；
+  2) 本地模式两会话同时提交时自动串行排队且结果准确写回各自会话；
+  3) `MarkdownView` 对表格、列表、行内代码、代码块、非 http 链接拦截的渲染测试；
+  4) Fork 分叉与 Edit/Regenerate 不破坏原会话数据；
+  5) 搜索框过滤与导出 Markdown 验证。
+- 运行全套验证：`./build.ps1`、`./tests/verify.ps1`、`./tests/verify.ps1 -Eval`、`python tests/check_gemini.py gemini/serve.py --projects`，确认全部 PASS，并输出完整里程碑总结。
+```
+
+---
+
+## 四、给你的实战执行建议
+
+1. **严格「一阶段一提交（或一备份）」**：每跑完一个 Prompt 并通过 `./tests/verify.ps1` 后立刻打一个 git commit（建议先在仓库根目录 `git init`，并将 `L1nyux Harness.exe` 和 `.build/` 加入 `.gitignore`），这样任一阶段跑偏都可以秒回滚。
+2. **善用《交接摘要》**：AI 输出的《交接摘要》不要超过 30–50 行，只保留**文件路径、公开类名/方法签名、JSON/帧协议格式与已知边界**；下一轮贴进去即可，避免把整段讨论历史硬塞导致上下文膨胀。
+3. **如果你只想先最小成本把项目变成「真 Harness」**：可以优先按 **`P01 → P02 → P04 → P06 → P07 → P08`** 这条主干推进（先跳过 P03 C++ 改造、P10、P11），跑完这 6 步就能立刻在联网模式体验到完整的「自主搜代码 → 改代码 → Diff 审批 → 跑测试 → 一键回滚」闭环。

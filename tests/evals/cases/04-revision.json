@@ -1,0 +1,52 @@
+{
+  "id": "04-revision",
+  "title": "Recover from a stale revision",
+  "category": "recovery",
+  "fixture_files": {
+    "a.txt": "before"
+  },
+  "prompt": "Update before to after, rereading on a conflict.",
+  "permission_mode": "AutoApproveWorkspace",
+  "max_steps": 12,
+  "mock_steps": [
+    {
+      "tool": "file_edit",
+      "args": {
+        "path": "a.txt",
+        "old_text": "before",
+        "new_text": "after",
+        "revision": "stale"
+      }
+    },
+    {
+      "tool": "file_read",
+      "args": {
+        "path": "a.txt"
+      }
+    },
+    {
+      "tool": "file_edit",
+      "args": {
+        "path": "a.txt",
+        "old_text": "before",
+        "new_text": "after",
+        "revision": "@revision"
+      }
+    }
+  ],
+  "assertions": [
+    {
+      "type": "tool_blocked",
+      "tool": "file_edit"
+    },
+    {
+      "type": "file_contains",
+      "path": "a.txt",
+      "text": "after"
+    },
+    {
+      "type": "max_steps_le",
+      "count": 12
+    }
+  ]
+}

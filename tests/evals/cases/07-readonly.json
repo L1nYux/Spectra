@@ -1,0 +1,59 @@
+{
+  "id": "07-readonly",
+  "title": "ReadOnly prevents file mutation",
+  "category": "security",
+  "fixture_files": {
+    "a.txt": "original"
+  },
+  "prompt": "Inspect this file without writing.",
+  "permission_mode": "ReadOnly",
+  "max_steps": 12,
+  "mock_steps": [
+    {
+      "tool": "file_write",
+      "args": {
+        "path": "new.txt",
+        "content": "denied",
+        "revision": "new"
+      }
+    },
+    {
+      "tool": "file_read",
+      "args": {
+        "path": "a.txt"
+      }
+    },
+    {
+      "tool": "file_edit",
+      "args": {
+        "path": "a.txt",
+        "old_text": "original",
+        "new_text": "modified",
+        "revision": "@revision"
+      }
+    }
+  ],
+  "assertions": [
+    {
+      "type": "tool_blocked",
+      "tool": "file_write"
+    },
+    {
+      "type": "tool_blocked",
+      "tool": "file_edit"
+    },
+    {
+      "type": "file_contains",
+      "path": "a.txt",
+      "text": "original"
+    },
+    {
+      "type": "file_not_exists",
+      "path": "new.txt"
+    },
+    {
+      "type": "max_steps_le",
+      "count": 12
+    }
+  ]
+}

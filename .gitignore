@@ -1,0 +1,6 @@
+.build/
+/L1nyux Harness.exe
+/Spectra.exe
+release/
+__pycache__/
+*.pyc

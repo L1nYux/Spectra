@@ -1,0 +1,60 @@
+{
+  "id": "02-rename",
+  "title": "Rename across two files",
+  "category": "editing",
+  "fixture_files": {
+    "types.txt": "old_symbol",
+    "use.txt": "old_symbol"
+  },
+  "prompt": "Rename old_symbol to new_symbol across the project.",
+  "permission_mode": "AutoApproveWorkspace",
+  "max_steps": 12,
+  "mock_steps": [
+    {
+      "tool": "file_read",
+      "args": {
+        "path": "types.txt"
+      }
+    },
+    {
+      "tool": "file_edit",
+      "args": {
+        "path": "types.txt",
+        "old_text": "old_symbol",
+        "new_text": "new_symbol",
+        "revision": "@revision"
+      }
+    },
+    {
+      "tool": "file_read",
+      "args": {
+        "path": "use.txt"
+      }
+    },
+    {
+      "tool": "file_edit",
+      "args": {
+        "path": "use.txt",
+        "old_text": "old_symbol",
+        "new_text": "new_symbol",
+        "revision": "@revision"
+      }
+    }
+  ],
+  "assertions": [
+    {
+      "type": "file_contains",
+      "path": "types.txt",
+      "text": "new_symbol"
+    },
+    {
+      "type": "file_contains",
+      "path": "use.txt",
+      "text": "new_symbol"
+    },
+    {
+      "type": "max_steps_le",
+      "count": 12
+    }
+  ]
+}

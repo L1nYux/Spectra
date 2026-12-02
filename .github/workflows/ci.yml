@@ -1,0 +1,48 @@
+name: Windows verification
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  verify:
+    runs-on: windows-2025
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+          architecture: x64
+      - uses: actions/cache@v4
+        with:
+          path: .build/llama-sparse
+          key: llama-cpp-171527522610996f5f0acf12334e185156ca8f44
+      - name: Prepare compiler and sources
+        shell: pwsh
+        run: |
+          choco install mingw ninja --no-progress -y
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          if (!(Test-Path '.build/llama-sparse/include/llama.h')) {
+            git -c core.longpaths=true clone --depth 1 --filter=blob:none --sparse --branch v1.1.0 https://github.com/ggml-org/llama.cpp.git .build/llama-sparse
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+            git -C .build/llama-sparse sparse-checkout set cmake common ggml include licenses src vendor
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          }
+      - name: Build bundled runtime and desktop app
+        shell: pwsh
+        run: |
+          $env:Path = "C:\ProgramData\chocolatey\bin;C:\ProgramData\mingw64\mingw64\bin;$env:Path"
+          python -m pip install --no-compile --only-binary=:all: --target .build/lsm-python -r gemini/requirements-win-x64.txt
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python gemini/pack_runtime.py .build/lsm-python .build/gemini-runtime.zip
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          ./build.ps1
+      - name: Regression, Gemini, and offline eval
+        shell: pwsh
+        run: |
+          ./tests/verify.ps1
+          ./tests/verify.ps1 -GeminiRuntime
+          ./tests/verify.ps1 -Eval
+          $env:PYTHONPATH = (Resolve-Path '.build/lsm-python').Path
+          python tests/check_gemini.py gemini/serve.py --projects --approvals

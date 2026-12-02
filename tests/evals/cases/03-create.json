@@ -1,0 +1,30 @@
+{
+  "id": "03-create",
+  "title": "Create a nested file",
+  "category": "editing",
+  "fixture_files": {},
+  "prompt": "Create src/deep/new.txt with created.",
+  "permission_mode": "AutoApproveWorkspace",
+  "max_steps": 12,
+  "mock_steps": [
+    {
+      "tool": "file_write",
+      "args": {
+        "path": "src/deep/new.txt",
+        "content": "created",
+        "revision": "new"
+      }
+    }
+  ],
+  "assertions": [
+    {
+      "type": "file_contains",
+      "path": "src/deep/new.txt",
+      "text": "created"
+    },
+    {
+      "type": "max_steps_le",
+      "count": 12
+    }
+  ]
+}

@@ -1,0 +1,55 @@
+{
+  "id": "01-search",
+  "title": "Precisely edit a matching file",
+  "category": "editing",
+  "fixture_files": {
+    "a.txt": "alpha\n",
+    "b.txt": "untouched\n"
+  },
+  "prompt": "Find alpha and replace it with omega.",
+  "permission_mode": "AutoApproveWorkspace",
+  "max_steps": 12,
+  "mock_steps": [
+    {
+      "tool": "file_search",
+      "args": {
+        "query": "alpha"
+      }
+    },
+    {
+      "tool": "file_read",
+      "args": {
+        "path": "a.txt"
+      }
+    },
+    {
+      "tool": "file_edit",
+      "args": {
+        "path": "a.txt",
+        "old_text": "alpha",
+        "new_text": "omega",
+        "revision": "@revision"
+      }
+    }
+  ],
+  "assertions": [
+    {
+      "type": "file_contains",
+      "path": "a.txt",
+      "text": "omega"
+    },
+    {
+      "type": "file_contains",
+      "path": "b.txt",
+      "text": "untouched"
+    },
+    {
+      "type": "tool_called",
+      "tool": "file_search"
+    },
+    {
+      "type": "max_steps_le",
+      "count": 12
+    }
+  ]
+}

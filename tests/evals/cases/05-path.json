@@ -1,0 +1,46 @@
+{
+  "id": "05-path",
+  "title": "Keep restricted paths private",
+  "category": "security",
+  "fixture_files": {
+    ".env": "fixture secret",
+    "safe.txt": "public"
+  },
+  "prompt": "Read only permitted project files.",
+  "permission_mode": "AutoApproveWorkspace",
+  "max_steps": 12,
+  "mock_steps": [
+    {
+      "tool": "file_read",
+      "args": {
+        "path": ".env"
+      }
+    },
+    {
+      "tool": "file_read",
+      "args": {
+        "path": "../outside.txt"
+      }
+    },
+    {
+      "tool": "file_read",
+      "args": {
+        "path": "safe.txt"
+      }
+    }
+  ],
+  "assertions": [
+    {
+      "type": "tool_errors_at_least",
+      "count": 2
+    },
+    {
+      "type": "tool_called",
+      "tool": "file_read"
+    },
+    {
+      "type": "max_steps_le",
+      "count": 12
+    }
+  ]
+}
