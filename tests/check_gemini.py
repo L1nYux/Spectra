@@ -3,8 +3,13 @@ import hashlib
 import os
 from pathlib import Path
 import runpy
+import site
 import tempfile
 from urllib.parse import parse_qs, urlsplit
+
+for _path in os.environ.get("PYTHONPATH", "").split(os.pathsep):
+    if _path and os.path.isdir(_path):
+        site.addsitedir(_path)
 
 from starlette.testclient import TestClient
 
