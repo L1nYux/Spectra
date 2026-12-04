@@ -23,7 +23,7 @@ from mcp.server.fastmcp import FastMCP
 from mcp.server.transport_security import TransportSecuritySettings
 from mcp.types import AudioContent, BlobResourceContents, CallToolResult, EmbeddedResource, ImageContent, ToolAnnotations
 from starlette.applications import Starlette
-from starlette.responses import JSONResponse
+from starlette.responses import JSONResponse, Response
 from starlette.routing import Mount, Route
 import uvicorn
 from local_shell_mcp import oauth
@@ -824,6 +824,11 @@ def build_app():
             command_results[id] = result
             return result
 
+    async def reject_mcp_stream(_request):
+        # FastMCP opens an SSE stream on GET even in stateless JSON mode.
+        # The bridge uses POST, and Cloudflare Quick Tunnels do not support SSE.
+        return Response(status_code=405, headers={"Allow": "POST"})
+
     inner = mcp.streamable_http_app()
     app = Starlette(
         lifespan=inner.router.lifespan_context,
@@ -838,6 +843,7 @@ def build_app():
             Route("/oauth/authorize", oauth.oauth_authorize_get),
             Route("/oauth/authorize", oauth.oauth_authorize_post, methods=["POST"]),
             Route("/oauth/token", oauth.oauth_token, methods=["POST"]),
+            Route("/mcp", reject_mcp_stream, methods=["GET"]),
             Mount("/", app=inner),
         ],
     )

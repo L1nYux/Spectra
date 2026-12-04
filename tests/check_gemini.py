@@ -90,6 +90,10 @@ def verify(serve, root, dynamic=False, approvals=False):
         assert r.is_success, r.text
         auth["Authorization"] = "Bearer " + r.json()["access_token"]
         assert client.post("/oauth/token", data=token_request).status_code == 400
+
+        stream = client.get("/mcp", headers={**auth, "Accept": "text/event-stream"})
+        assert stream.status_code == 405 and stream.headers["allow"] == "POST", stream.text
+
         initial = rpc("initialize", {"protocolVersion": "2025-06-18", "capabilities": {},
                                      "clientInfo": {"name": "Gemini test client", "version": "1"}})
         assert initial.is_success and initial.json()["result"]["serverInfo"]["name"] == "L1nyux Workspace (LSM)", initial.text
