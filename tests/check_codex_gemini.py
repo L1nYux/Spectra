@@ -263,4 +263,4 @@ def verify(root):
 
 if __name__ == "__main__":
     with TemporaryDirectory() as directory:
-        verify(Path(directory))
+        verify(Path(directory).resolve())
