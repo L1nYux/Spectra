@@ -1,6 +1,6 @@
 ﻿param([string]$ModelPath, [switch]$GeminiRuntime, [string]$AppPath,
       [switch]$Eval, [string]$PythonPath='python', [switch]$WorkspaceUI, [switch]$NativeTools, [switch]$PhaseThreeUI, [switch]$GeminiUnpack, [switch]$FeaturesUI,
-      [string]$ScratchDirectory=([IO.Path]::GetTempPath()))
+      [switch]$ComfyUI, [string]$ScratchDirectory=([IO.Path]::GetTempPath()))
 $ErrorActionPreference='Stop'
 $project=Split-Path $PSScriptRoot
 $run=Join-Path ([IO.Path]::GetFullPath($ScratchDirectory)) ('L1nyux-verify-'+[guid]::NewGuid().ToString('N'))
@@ -16,7 +16,9 @@ $manifest=Join-Path $project 'src/Harness.manifest'
 $sources=@(Get-ChildItem -LiteralPath $PSScriptRoot -Filter '*Verify.cs' | ForEach-Object FullName)
 & (Join-Path $fw 'csc.exe') /nologo /langversion:5 /codepage:65001 /utf8output /target:exe /platform:x64 "/win32manifest:$manifest" "/out:$test" "/r:$app" @refs @sources
 if($LASTEXITCODE){throw 'Test compilation failed'}
-if($WorkspaceUI){
+if($ComfyUI){
+    & $test comfy $run
+}elseif($WorkspaceUI){
     & $test workspace-ui $run
 }elseif($FeaturesUI){
     & $test features-ui $run

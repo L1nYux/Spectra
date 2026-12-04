@@ -787,6 +787,57 @@ internal static partial class Verify {
             var runtimeField=typeof(MainWindow).GetField("gemini",BindingFlags.NonPublic|BindingFlags.Instance);
             Click(button("保存并启动"));Until(()=>button("检查 HTTPS").IsEnabled);
             var runtime=(GeminiRuntime)runtimeField.GetValue(window);
+            var scopeFile=Path.Combine(Path.GetDirectoryName(runtime.AuditPath),"project-scope.json");
+            Func<string> generation=()=>Convert.ToString(Store.Json().Deserialize<Dictionary<string,object>>(File.ReadAllText(scopeFile))["Version"]);
+            string original=generation();
+            string replacement=Directory.CreateDirectory(Path.Combine(config.Project,"other-root")).FullName;
+            book.Find(book.Selected).Path=replacement;
+            runtime.SetProjects(book);
+            string moved=generation();
+            runtime.SetProjects(book);
+            Check(original!=moved&&moved==generation(),"same project ID changing its path advances the generation exactly once");
+            book.Find(book.Selected).Path=config.Project;
+            runtime.SetProjects(book);
+            Check(generation()!=moved&&generation()!=original,"returning to the prior project path starts a fresh generation");
+            string candidate=Path.Combine(config.Project,"codex.exe");
+            File.WriteAllText(candidate,"fixture executable contents");
+            var saveCodex=typeof(GeminiRuntime).GetMethod("SaveCodexSettings",BindingFlags.NonPublic|BindingFlags.Static);
+            var settingsPath=(string)typeof(GeminiRuntime).GetProperty("CodexSettingsPath",BindingFlags.NonPublic|BindingFlags.Static).GetValue(null,null);
+            Func<Dictionary<string,object>> readCodex=()=>Store.Json().Deserialize<Dictionary<string,object>>(File.ReadAllText(settingsPath));
+            saveCodex.Invoke(null,new object[]{true,candidate});
+            var pinned=readCodex();
+            Check(Equals(pinned["Enabled"],true)&&Equals(pinned["Executable"],candidate)&&Convert.ToString(pinned["Sha256"]).Length==64,
+                "Codex settings save an explicit executable path and a local digest");
+            File.Delete(candidate);
+            saveCodex.Invoke(null,new object[]{false,candidate});
+            var disabled=readCodex();
+            Check(Equals(disabled["Enabled"],false)&&!Equals(disabled["Revision"],pinned["Revision"]),"Codex can be disabled even when its executable was removed");
+            string snapshot=Path.Combine(Path.GetDirectoryName(settingsPath),"desktop.json");
+            Until(()=>File.Exists(snapshot)&&File.ReadAllText(snapshot).Contains("Codex execution is disabled"));
+            string instance=(string)typeof(GeminiRuntime).GetField("instance",BindingFlags.NonPublic|BindingFlags.Instance).GetValue(runtime);
+            string approvalId=Guid.NewGuid().ToString("N");
+            string prompt=String.Join("\n",Enumerable.Repeat("检查工程内的 fixture.txt。",35))+"\n审查任务结尾";
+            var codexTasks=new[]{"pending_approval","running","stopping","completed"}.Select(status=>new {
+                job_id=Guid.NewGuid().ToString("N"),round=2,status=status,title="fixture "+status,
+                project_id=book.Selected,approval_id=status=="pending_approval"?approvalId:null,
+                result=status=="completed"?"经过限制的测试摘要":null
+            }).ToArray();
+            File.WriteAllText(snapshot,Store.Json().Serialize(new {instance=instance,tasks=codexTasks,approvals=new[]{new {
+                id=approvalId,kind="codex_turn",summary="Codex · 审查夹具",
+                detail=new {title="审查夹具",prompt=prompt,subject="local-user",issuer=config.Origin,client_id="fixture-client",
+                    project=book.Selected,root=config.Project,generation=generation(),round=2}
+            }}}));
+            typeof(MainWindow).GetMethod("OpenTaskCenter",BindingFlags.NonPublic|BindingFlags.Instance).Invoke(window,null);
+            Tick();
+            var center=(Window)typeof(MainWindow).GetField("taskCenter",BindingFlags.NonPublic|BindingFlags.Instance).GetValue(window);
+            var labels=Tree(center).OfType<TextBlock>().Select(t=>t.Text).ToList();
+            Check(new[]{"待审批","运行中","停止中","已完成"}.All(state=>labels.Any(text=>text.StartsWith(state)))&&
+                labels.Any(text=>text.Contains("经过限制的测试摘要")),"task center reads Codex states and a bounded result from the local snapshot");
+            Click(Tree(center).OfType<Button>().Single(b=>Equals(b.Content,"审查")));
+            var approval=window.OwnedWindows.OfType<Window>().Single(w=>w.Title=="操作审批");
+            Check(Tree(approval).OfType<TextBox>().Any(t=>t.Text.Contains(prompt)&&t.IsReadOnly&&Double.IsPositiveInfinity(t.MaxHeight)),
+                "Codex approval exposes the complete second-round prompt in the scrollable, read-only form");
+            approval.Close();center.Close();
             var worker=(Process)typeof(GeminiRuntime).GetField("lsm",BindingFlags.NonPublic|BindingFlags.Instance).GetValue(runtime);
             worker.Kill();
             Until(()=>runtimeField.GetValue(window)==null);
@@ -1385,6 +1436,7 @@ internal static partial class Verify {
             typeof(Store).GetField("RootOverride",BindingFlags.NonPublic|BindingFlags.Static).SetValue(null,
                 Path.Combine(Path.GetDirectoryName(Assembly.GetExecutingAssembly().Location),"isolated-store"));
             if(args[0]=="workspace-ui") {var app=new Application();WorkspaceUI(args[1]);app.Shutdown();return 0;}
+            if(args[0]=="comfy") {ComfyChecks(args[1]);return 0;}
             if(args[0]=="features-ui") {var app=new Application();FeaturesUI(args[1]);app.Shutdown();return 0;}
             if(args[0]=="gemini-unpack") {GeminiLongUnpack(args[1]);return 0;}
             if(args[0]=="eval") {Eval(args[1],args[2],args[3],args[4],args[5]);return 0;}

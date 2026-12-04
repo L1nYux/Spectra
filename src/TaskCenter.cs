@@ -23,9 +23,13 @@ public sealed partial class MainWindow {
         Action update=()=>{
             var tasks=runs.Tasks.ToArray();var bridge=gemini;
             var approvals=bridge==null?new List<Dictionary<string,object>>():bridge.UndecidedCommands();
+            var codex=GeminiRuntime.ReadCodexSnapshot();
+            bool codexLive=bridge!=null&&bridge.OwnsCodexSnapshot(codex);
+            var codexTasks=codex==null||codex.tasks==null?new List<GeminiRuntime.CodexTask>():codex.tasks;
             string projectRequest=bridge==null?null:bridge.PendingProject();
             string signature=filters.SelectedIndex+"|"+projectRequest+"|"+String.Join("|",approvals.Select(a=>Convert.ToString(a["id"])))+"|"+
-                String.Join("|",tasks.Select(r=>r.Started.Ticks+":"+StateOf(r)+":"+r.Approval+":"+r.Chat.Visible+":"+r.Chat.Title()));
+                String.Join("|",tasks.Select(r=>r.Started.Ticks+":"+StateOf(r)+":"+r.Approval+":"+r.Chat.Visible+":"+r.Chat.Title()))+
+                "|"+codexLive+"|"+Store.Json().Serialize(codexTasks);
             if(signature==previous)return;
             previous=signature;rows.Children.Clear();
             int filter=filters.SelectedIndex;
@@ -35,7 +39,28 @@ public sealed partial class MainWindow {
             }
             if(filter==0||filter==2)foreach(var approval in approvals) {
                 var item=approval;
+                if(Convert.ToString(item["kind"])=="codex_turn")continue;
                 AddTaskRow(rows,Convert.ToString(item["summary"]),"Gemini 网页桥接","待审批",new[]{ChipBtn("审查",()=>ReviewGeminiRequest(bridge,item))});
+            }
+            foreach(var item in codexTasks) {
+                var approval=approvals.FirstOrDefault(a=>Convert.ToString(a["id"])==item.approval_id);
+                bool active=CodexInProgress(item.status),waiting=codexLive&&approval!=null;
+                if(filter==1&&(!active||!codexLive)||filter==2&&!waiting||filter==3&&active)continue;
+                var actions=new List<Button>();
+                if(waiting)actions.Add(ChipBtn("审查",()=>ReviewGeminiRequest(bridge,approval)));
+                if(codexLive&&active&&item.status!="stopping")actions.Add(GhostBtn("停止",()=>{
+                    try {if(bridge==gemini)bridge.CancelCodex(item);}
+                    catch(Exception error){Notice(error.Message);}
+                }));
+                if(!String.IsNullOrWhiteSpace(item.result))actions.Add(GhostBtn("摘要",()=>OpenCodexSummary(dialog,item)));
+                var project=GeminiProjects.Find(item.project_id);
+                string state=CodexState(item.status);
+                if(!codexLive&&active)state="桥接离线 · 上次为"+state;
+                else if(codexLive&&item.status=="pending_approval"&&!waiting)state="正在确认审批";
+                string detail="第 "+item.round+" 轮"+(project==null?"":" · "+project.Name);
+                var excerpt=ContextManager.Excerpt(item.result??item.reason,150);
+                if(!String.IsNullOrWhiteSpace(excerpt))detail+=" · "+excerpt;
+                AddTaskRow(rows,"Codex · "+(item.title??item.job_id),detail,state,actions);
             }
             foreach(var run in tasks) {
                 bool active=run.Finished==default(DateTimeOffset),waiting=run.ApprovalWindow!=null;
@@ -55,6 +80,35 @@ public sealed partial class MainWindow {
         timer.Tick+=(s,e)=>update();filters.SelectionChanged+=(s,e)=>update();
         dialog.Closed+=(s,e)=>{timer.Stop();taskCenter=null;};
         dialog.Content=layout;update();timer.Start();dialog.Show();
+    }
+
+    void OpenCodexSummary(Window owner,GeminiRuntime.CodexTask task) {
+        var window=new Window{Owner=owner,Title="Codex 审查摘要",Width=640,Height=430,MinWidth=370,MinHeight=220,
+            ShowInTaskbar=false,WindowStartupLocation=WindowStartupLocation.CenterOwner};
+        UiChrome.ApplyWindowTheme(window,darkMode,AccentHex());
+        window.Content=new TextBox {Text=task.result,Margin=new Thickness(18),IsReadOnly=true,TextWrapping=TextWrapping.Wrap,
+            VerticalScrollBarVisibility=ScrollBarVisibility.Auto};
+        window.Show();
+    }
+    static bool CodexInProgress(string state) {
+        return state=="pending_approval"||state=="queued"||state=="starting"||state=="running"||state=="stopping";
+    }
+    static string CodexState(string state) {
+        switch(state) {
+            case "pending_approval": return "待审批";
+            case "queued": return "已排队";
+            case "starting": return "启动中";
+            case "running": return "运行中";
+            case "stopping": return "停止中";
+            case "completed": return "已完成";
+            case "interrupted": return "已中断";
+            case "canceled": return "已取消";
+            case "denied": return "已拒绝";
+            case "expired": return "审批已失效";
+            case "lost": return "轮次失联";
+            case "local_unavailable": return "本机不可用";
+            default: return "失败";
+        }
     }
 
     static string StateOf(ChatRun run) {

@@ -48,5 +48,18 @@ jobs:
           ./tests/verify.ps1
           ./tests/verify.ps1 -GeminiRuntime
           ./tests/verify.ps1 -Eval
+          ./tests/verify.ps1 -ComfyUI
+          ./tests/verify.ps1 -GeminiUnpack
           $env:PYTHONPATH = (Resolve-Path '.build/lsm-python').Path
           python tests/check_gemini.py gemini/serve.py --projects --approvals
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python tests/check_comfy.py
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python tests/check_comfy_gemini.py
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python tests/check_codex.py -v
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python tests/check_codex_snapshot.py -v
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python tests/check_codex_gemini.py
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }

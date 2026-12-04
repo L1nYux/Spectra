@@ -35,8 +35,10 @@ public sealed partial class MainWindow {
         audit.Margin=new Thickness(8,0,0,0);
         var recent=ChipBtn("最近改动",()=>ShowGeminiCheckpoint());
         recent.Margin=new Thickness(8,0,0,0);
-        foreach(var button in new[]{review,audit,recent}){button.Padding=new Thickness(5,4,5,4);button.FontSize=12;button.MinHeight=28;}
-        right.Children.Add(review);right.Children.Add(audit);right.Children.Add(recent);
+        var tasks=ChipBtn("任务中心",OpenTaskCenter);tasks.Margin=new Thickness(8,0,0,0);
+        foreach(var button in new[]{review,audit,recent,tasks}){
+            button.Padding=new Thickness(5,4,5,4);button.FontSize=12;button.MinHeight=28;right.Children.Add(button);
+        }
         DockPanel.SetDock(right,Dock.Right);
         row.Children.Add(right);row.Children.Add(left);
         box.Child=row;
@@ -62,7 +64,18 @@ public sealed partial class MainWindow {
         string diff=fields==null?"":WorkspaceToolProvider.Arg(fields,"diff");
         var display=fields==null?new Dictionary<string,object>():new Dictionary<string,object>(fields);
         display.Remove("diff");
-        var window=OpenApproval(new ApprovalRequest{Id=id,Summary=Convert.ToString(item["summary"]),Detail=Store.Json().Serialize(display),Diff=diff},
+        var request=new ApprovalRequest{Id=id,Summary=Convert.ToString(item["summary"]),Detail=Store.Json().Serialize(display),Diff=diff};
+        if(Convert.ToString(item["kind"])=="codex_turn") {
+            Func<string,string> value=key=>WorkspaceToolProvider.Arg(display,key);
+            var project=GeminiProjects.Find(value("project"));
+            request.Tool="codex_turn";
+            request.Detail="Codex 只读审查 · 第 "+value("round")+" 轮\n工程  "+
+                (project==null?value("project"):project.Name)+"\n目录  "+value("root")+"\n代次  "+value("generation")+
+                "\nOAuth 主体  "+value("subject")+"\n签发方  "+value("issuer")+"\n客户端  "+value("client_id")+
+                "\n\n批准后，Spectra 会生成本轮独立的工程文本副本。任务内容及审查所需的副本内容会发送给 Codex。工具仅可读取副本中的工程文件，禁止写入、联网或提升权限。"+
+                "\n\n"+value("title")+"\n\n"+value("prompt");
+        }
+        var window=OpenApproval(request,
             decision=>{try{runtime.DecideCommand(id,decision);}catch(Exception error){Notice(error.Message);}},CancellationToken.None);
         geminiApprovalWindows[id]=window;window.Closed+=(s,e)=>geminiApprovalWindows.Remove(id);
     }
@@ -152,7 +165,7 @@ public sealed partial class MainWindow {
             };
             detailBox.Child=new TextBox {
                 Style=StyleRes("MessageTextBox"),Text=request.Detail,FontFamily=MonoFont,FontSize=12.5,
-                MaxHeight=130,VerticalScrollBarVisibility=ScrollBarVisibility.Auto
+                MaxHeight=request.Tool=="codex_turn"?Double.PositiveInfinity:130,VerticalScrollBarVisibility=ScrollBarVisibility.Auto
             };
             details.Children.Add(detailBox);
         }
@@ -206,7 +219,7 @@ public sealed partial class MainWindow {
     static bool ToolsEnabled(Chat chat) {object disabled;return !chat.Options.TryGetValue("disable_tools",out disabled)||!(disabled is bool)||!(bool)disabled;}
     void AddToolControls(Panel actions) {
         var chat=Chat;
-        if(w.Projects.Find(chat.ProjectId)==null&&!w.McpServers.Any(c=>c.Enabled)&&!ContextManager.OnDemand(w,chat).Any())return;
+        if(w.Projects.Find(chat.ProjectId)==null&&!w.McpServers.Any(c=>c.Enabled)&&!ContextManager.OnDemand(w,chat).Any()&&!ComfyAvailable())return;
         var permission=new ComboBox {
             ItemsSource=new[]{"只读","写入前询问","允许项目文件编辑"},SelectedIndex=(int)PermissionFor(chat),
             MinWidth=0,MinHeight=28,Padding=new Thickness(5,3,5,3),FontSize=12,

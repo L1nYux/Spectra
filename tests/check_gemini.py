@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import runpy
 import site
+import sys
 import tempfile
 from urllib.parse import parse_qs, urlsplit
 
@@ -12,6 +13,9 @@ for _path in os.environ.get("PYTHONPATH", "").split(os.pathsep):
         site.addsitedir(_path)
 
 from starlette.testclient import TestClient
+from comfy_fixture import FakeComfy
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "gemini"))
 
 
 def verify(serve, root, dynamic=False, approvals=False):
@@ -48,8 +52,10 @@ def verify(serve, root, dynamic=False, approvals=False):
         ]}
         (state / "project-scope.json").write_text(__import__("json").dumps(scope), encoding="utf-8")
         os.environ["L1NYUX_PROJECT_STATE"] = str(state)
+        os.environ["SPECTRA_CODEX_DIRECTORY"] = str(root / "codex")
     else:
         os.environ.pop("L1NYUX_PROJECT_STATE", None)
+        os.environ.pop("SPECTRA_CODEX_DIRECTORY", None)
     os.environ.update({"LOCAL_SHELL_MCP_" + key: value for key, value in env.items()})
     os.environ["L1NYUX_REQUIRE_WRITE_APPROVAL"] = "1" if approvals else "0"
     app = runpy.run_path(str(serve))["build_app"]()
@@ -99,7 +105,8 @@ def verify(serve, root, dynamic=False, approvals=False):
         assert initial.is_success and initial.json()["result"]["serverInfo"]["name"] == "L1nyux Workspace (LSM)", initial.text
         tools = rpc("tools/list").json()["result"]["tools"]
         names = {"file_list", "file_read", "file_read_media", "file_edit", "file_write", "file_glob", "file_search",
-                 "file_delete", "file_move", "git_status", "git_diff", "command_run", "command_poll"}
+                 "file_delete", "file_move", "git_status", "git_diff", "command_run", "command_poll", "comfyui_query", "comfyui_control",
+                 "codex_dispatch", "codex_status", "codex_followup", "codex_cancel"}
         if dynamic:
             names |= {"project_list", "project_select"}
         assert {tool["name"] for tool in tools} == names
@@ -125,6 +132,52 @@ def verify(serve, root, dynamic=False, approvals=False):
                 manifest = json.loads((state / "checkpoints" / id / "manifest.json").read_text(encoding="utf-8"))
                 assert manifest["files"] and manifest["checkpoint_id"] == id
             return value
+
+        unavailable = ok("codex_dispatch", request_id="disabled", title="Fixture", prompt="Review notes.txt")
+        assert unavailable["status"] == "local_unavailable", unavailable
+        if dynamic:
+            assert "disabled" in unavailable["reason"] and ok("codex_status", job_id=unavailable["job_id"])["status"] == "local_unavailable"
+        print("PASS signed OAuth Codex discovery and production fail-closed tool responses")
+
+        with FakeComfy() as comfy:
+            import json
+            assert ok("comfyui_query", action="status")["system"]["system"]["comfyui_version"] == "fixture"
+            graph = {"1": {"class_type": "TestImage", "inputs": {"text": "approved content"}}}
+            workflow_file = project / "workflow.json"
+            workflow_file.write_text(json.dumps(graph), encoding="utf-8")
+            pending = ok("comfyui_control", action="run", path="workflow.json")
+            workflow_file.write_text('{"nodes":[]}', encoding="utf-8")
+            id = pending["id"]
+            assert ok("command_poll", id=id)["status"] == "pending" and not comfy.prompts
+            (state / "approval-decisions.json").write_text(json.dumps([{"id": id, "approved": True}]), encoding="utf-8")
+            result = ok("command_poll", id=id)
+            assert result["status"] == "ok" and len(comfy.prompts) == 1, result
+            assert comfy.prompts[0]["prompt"] == graph
+            assert ok("command_poll", id=id) == result and len(comfy.prompts) == 1
+            prompt_id = result["result"]["prompt_id"]
+            comfy.finish(prompt_id)
+            assert ok("comfyui_query", action="history", prompt_id=prompt_id)["jobs"][prompt_id]["status"]["completed"]
+            downloaded = ok("comfyui_control", action="download", filename="result.png", destination="result.png")
+            id = downloaded["id"]
+            assert not (project / "result.png").exists()
+            (state / "approval-decisions.json").write_text(json.dumps([{"id": id, "approved": True}]), encoding="utf-8")
+            assert ok("command_poll", id=id)["status"] == "ok"
+            assert (project / "result.png").read_bytes() == comfy.media
+            assert tool("comfyui_control", action="download", filename="result.png", destination="../escape.png")["isError"]
+            assert tool("comfyui_control", action="download", filename="result.png", destination="result.png")["isError"]
+            denied = ok("comfyui_control", action="interrupt")
+            before = len(comfy.calls)
+            (state / "approval-decisions.json").write_text(json.dumps([{"id": denied["id"], "approved": False}]), encoding="utf-8")
+            assert ok("command_poll", id=denied["id"])["status"] == "denied" and len(comfy.calls) == before
+            # Upload approval is bound to the bytes the user reviewed.
+            (project / "upload.png").write_bytes(b"original")
+            upload = ok("comfyui_control", action="upload", path="upload.png")
+            (project / "upload.png").write_bytes(b"changed")
+            (state / "approval-decisions.json").write_text(json.dumps([{"id": upload["id"], "approved": True}]), encoding="utf-8")
+            assert ok("command_poll", id=upload["id"])["status"] == "error"
+            for name in ("workflow.json", "result.png", "upload.png"):
+                (project / name).unlink()
+            print("PASS Gemini ComfyUI queries, frozen graph approvals, single submission, output download, denial and upload revision")
 
         assert [entry["path"] for entry in ok("file_list")["entries"]] == ["notes.txt"]
         for filename, kind, mime in [("photo.png", "image", "image/png"), ("clip.mp4", "resource", "video/mp4"),

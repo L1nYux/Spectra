@@ -24,6 +24,7 @@ $jsonLicense = Join-Path $LlamaSource 'licenses/LICENSE-jsonhpp'
 $httpLicense = Join-Path $LlamaSource 'vendor/cpp-httplib/LICENSE'
 $gemini = Join-Path $PSScriptRoot '.build/gemini-runtime.zip'
 $style = Join-Path $PSScriptRoot 'gemini/workstyle.md'
+$comfyTools = Join-Path $PSScriptRoot 'gemini/comfy_tools.json'
 if (!(Test-Path -LiteralPath $gemini)) { throw 'Build the Gemini runtime ZIP as described in README.md.' }
 $framework = Join-Path $env:WINDIR 'Microsoft.NET/Framework64/v4.0.30319'
 $wpf = Join-Path $framework 'WPF'
@@ -42,6 +43,7 @@ $theme = Join-Path $PSScriptRoot 'src/Theme.xaml'
 $icon = Join-Path $PSScriptRoot 'src/Harness.ico'
 $manifest = Join-Path $PSScriptRoot 'src/Harness.manifest'
 $backendDefine = '/define:L1NYUX_' + $Backend.ToUpperInvariant()
+$cloudResource += "/resource:$comfyTools,ComfyTools.json"
 & (Join-Path $framework 'csc.exe') /nologo /langversion:5 /target:winexe /platform:x64 /optimize+ /utf8output /codepage:65001 $backendDefine "/win32icon:$icon" "/win32manifest:$manifest" "/resource:$theme,Theme.xaml" "/resource:$worker,l1nyux-local.exe" "/resource:$license,llama.cpp.LICENSE" "/resource:$jsonLicense,json.hpp.LICENSE" "/resource:$httpLicense,cpp-httplib.LICENSE" "/resource:$gemini,GeminiRuntime.zip" "/resource:$style,GeminiWorkstyle.md" "/out:$output" @cloudResource @references @sources
 if ($LASTEXITCODE -ne 0) { throw 'Compilation failed' }
 Get-Item -LiteralPath $output | Select-Object FullName,Length

@@ -13,6 +13,14 @@
 * **[点击直接下载最新版：`Spectra-win-x64.zip`](https://github.com/L1nYux/Spectra/releases/latest/download/Spectra-win-x64.zip)**
 * [前往 Releases 页面查看全部版本与 SHA-256 校验值](https://github.com/L1nYux/Spectra/releases)
 
+## v1.1.0 更新
+
+* 新增 ComfyUI 连接，本地、API 和 Gemini 三种模式共用节点查询、工作流提交、任务管理及图片传输能力，生成和变更操作沿用桌面审批。
+* 新增 Codex 只读审查的任务管理、独立审批、任务中心摘要、取消及一次原线程复查。每轮使用经过筛选的独立工程文本副本。
+* 修复 Gemini MCP 的独立 SSE 连接兼容性，以及 Windows 重定向输入的 UTF-8 BOM 问题。
+
+**Codex 当前处于实验接入阶段。** 已在 Gemini 网页与真实 Codex 模型上完成合成工程验收。正式启动入口尚待接入经过验证的 Windows 隔离后端，开启「启用 Codex 任务」后仍会报告不可用。请以控制台的就绪提示为准。详细进展见 [Codex 接入与验收记录](docs/codex-integration-architecture.md)。
+
 ---
 
 ## 核心功能亮点
@@ -47,6 +55,7 @@
   * **流畅的阅读与导航**：长代码块支持一键折叠/展开，`Alt + ↑ / ↓` 快速在对话消息间上下跳转，`Ctrl + K` 随时呼出全局命令面板。
 
 ### 5. 效率细节
+* **ComfyUI 联动**：本地、API 和 Gemini 三种模式共用本机 ComfyUI 连接。可查询节点/模型、提交 API 格式工作流、修改输入参数、查询和取消任务、上传图片、下载生成结果。到「扩展与工具」中的「ComfyUI 连接」设置地址（默认 `http://127.0.0.1:8188`）；Gemini 控制台也有相同设置。生成和变更操作沿用桌面审批。[配置与使用说明](docs/comfyui.md)。
 * **扩展、Skill 与模型系统指令**：支持导入 JSON 文本转换插件、Markdown 形式的 Skill（支持按需加载）以及外部 MCP 工具服务；内置主流模型系列的系统指令库（`jailbreak/` 目录），打开开关即可一键预览并启用。
 * **分支试错与会话包分享**：从历史任意一轮「分叉为新对话」或「编辑后重发」，不影响原对话主线；还能把整段对话连同图片附件一起打包成 `.hchat` 文件发给朋友，对方导入就能接续查看。
 * **断电崩不了、密钥不外泄**：800ms 自动保存草稿，写入采用原子日志防损坏，中断的生成任务重启后自动保留到「待重试」；所有 API Key 和授权凭据均使用 Windows 当前用户加密保护（DPAPI），离开你的电脑无人能解。
@@ -71,6 +80,21 @@
 
 ---
 
+## ComfyUI 使用
+
+1. 启动本机 ComfyUI，确认其页面可访问。
+2. 在 Spectra 的「扩展与工具 → ComfyUI 连接」中填写地址，默认 `http://127.0.0.1:8188`，测试连接并保存，勾选需要使用的模式。
+3. 在支持工具调用的模型对话中启用工具，或在 Gemini 中选择 Spectra 连接器，要求查询模型、提交 API 格式工作流或获取生成结果。
+4. 在桌面端核对并批准工作流提交、上传、下载等变更操作。工作流需要的节点和模型由你已有的 ComfyUI 提供。
+
+完整工具列表、工作流示例与中断语义见 [ComfyUI 配置与使用说明](docs/comfyui.md)。
+
+## Codex 只读审查实验
+
+「Gemini 网页工程」页新增「Codex 只读审查」设置。任务中心支持显示审批、运行状态、停止和结果摘要。每轮审查副本沿用可见文件、密钥排除与根目录 `.gitignore` 规则，单个 UTF-8 文本文件上限 256 KiB，整轮上限 64 MiB。复查需要新的审批并生成新副本。
+
+正式执行仍受本机隔离门槛限制。开发者可通过后文的合成工程测试验收协议、Windows MXC 与真实 App Server，具体结果见 [架构文档](docs/codex-integration-architecture.md)。
+
 ## 背后的技术底座
 
 Spectra 追求“外在轻盈好看、内里扎实可靠”。它没有使用臃肿的浏览器套壳框架，而是基于以下核心技术打造：
@@ -82,3 +106,44 @@ Spectra 追求“外在轻盈好看、内里扎实可靠”。它没有使用臃
 * **模型越狱**：引用开源项目[jailbreaks](https://github.com/togg53192-cmd/jailbreaks)。使用时请遵守道德与法律法规
 
 > **开发者说明**：如果你需要从源码自行构建 CPU / Vulkan / CUDA 版本，或查阅内部协议、Schema 与阶段交接文档，请参阅 [阶段交接与开发文档](docs/stages/README.md) 及构建脚本 [build.ps1](build.ps1)。
+
+## 从源码构建与验证
+
+在 Windows x64 上准备 Python 3.13、.NET Framework 4.8、CMake、Ninja 和支持 C++ 的编译器。CPU 构建需要 AVX2。将固定版本的 llama.cpp 放入 `.build/llama-sparse`。
+
+```powershell
+git clone --filter=blob:none --sparse --branch v1.1.0 https://github.com/ggml-org/llama.cpp.git .build/llama-sparse
+git -C .build/llama-sparse sparse-checkout set cmake common ggml include licenses src vendor
+git -C .build/llama-sparse checkout 171527522610996f5f0acf12334e185156ca8f44
+python -m pip install --only-binary=:all: --target .build/lsm-python -r gemini/requirements-win-x64.txt
+python gemini/pack_runtime.py .build/lsm-python .build/gemini-runtime.zip
+./build.ps1
+```
+
+生成包含程序、说明和模型指令的便携 ZIP。
+
+```powershell
+./package.ps1
+```
+
+在构建后的程序上运行回归。
+
+```powershell
+./tests/verify.ps1
+./tests/verify.ps1 -GeminiRuntime
+./tests/verify.ps1 -ComfyUI
+$env:PYTHONPATH = (Resolve-Path .build/lsm-python).Path
+python tests/check_gemini.py gemini/serve.py --projects --approvals
+python tests/check_comfy.py
+python tests/check_comfy_gemini.py
+python tests/check_codex.py -v
+python tests/check_codex_snapshot.py -v
+python tests/check_codex_gemini.py
+```
+
+真实 Windows MXC 与 App Server 测试需额外安装受支持的官方 Codex。它们仅使用合成文件，本机 App Server 测试的模型响应由夹具提供。
+
+```powershell
+python tests/check_codex_windows.py (Get-Command codex.exe).Source --scratch .build --review-copy
+python tests/check_codex_app_server.py (Get-Command codex.exe).Source --scratch .build
+```

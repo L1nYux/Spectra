@@ -19,7 +19,7 @@ public sealed partial class MainWindow {
     void RememberProjects(bool forGemini) {
         if(forGemini) {
             if(gemini!=null && gemini.Running)gemini.SetProjects(GeminiProjects);
-            GeminiRuntime.SaveProjects(GeminiProjects);
+            else GeminiRuntime.SaveProjects(GeminiProjects);
         } else {dirty=true;TrySave();}
     }
 

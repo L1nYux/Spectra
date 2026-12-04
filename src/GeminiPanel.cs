@@ -83,6 +83,7 @@ public sealed partial class MainWindow {
         body.Children.Add(new ScrollViewer {Content=panel,VerticalScrollBarVisibility=ScrollBarVisibility.Auto,HorizontalScrollBarVisibility=ScrollBarVisibility.Disabled});
 
         var heading=Label("Gemini 网页工程",23,TextHeadingHex());heading.FontWeight=FontWeights.SemiBold;panel.Children.Add(heading);Gap(panel,3);
+        BuildComfySettings(panel);
         panel.Children.Add(Label("通过内置 local-shell-mcp 与 OAuth 桥接，让 Gemini 网页版 Custom App 安全读写下方选定的本机工程。",13,TextSecondaryHex()));Gap(panel,14);
 
         var projects=GeminiProjects;
@@ -283,6 +284,7 @@ public sealed partial class MainWindow {
             }
         };
         panel.Children.Add(Card(cfgStack));
+        AddGeminiCodexSettings(panel);
 
         // Card 2: Connect in Gemini
         var connectStack=new StackPanel();
@@ -327,6 +329,45 @@ public sealed partial class MainWindow {
             button.Margin=new Thickness(0,0,8,6);links.Children.Add(button);
         }
         panel.Children.Add(Card(connectStack));
+    }
+
+    void AddGeminiCodexSettings(Panel panel) {
+        var settings=GeminiRuntime.LoadCodexSettings();
+        var content=new StackPanel();
+        CardHeading(content,"Codex 只读审查",null);
+        var enabled=new CheckBox{Content="启用 Codex 任务",IsChecked=settings.Enabled,Margin=new Thickness(0,0,0,10)};
+        content.Children.Add(enabled);
+        var path=new TextBox{Text=settings.Executable??"",FontFamily=MonoFont};
+        var row=new DockPanel();
+        var browse=GhostBtn("浏览",()=>{
+            var picker=new Microsoft.Win32.OpenFileDialog{Title="选择信任的官方 codex.exe",
+                Filter="Codex|codex.exe",CheckFileExists=true,RestoreDirectory=true};
+            if(picker.ShowDialog(this)==true)path.Text=picker.FileName;
+        });
+        browse.Margin=new Thickness(8,0,0,0);
+        DockPanel.SetDock(browse,Dock.Right);row.Children.Add(browse);row.Children.Add(path);
+        Field(content,"可信 Codex 可执行文件",row);
+        var feedback=Label("",12,TextSecondaryHex());
+        var readiness=Label("",12,TextSecondaryHex());
+        Action update=()=>{
+            var bridge=gemini;
+            var state=GeminiRuntime.ReadCodexSnapshot();
+            if(bridge!=null&&bridge.OwnsCodexSnapshot(state))readiness.Text=state.unavailable??"可接收待审批任务。";
+            else if(bridge!=null&&bridge.Running)readiness.Text="本机 Codex 任务状态不可用。";
+            else readiness.Text="启动 Gemini 桥接后检查本机隔离状态。";
+        };
+        var save=Btn("保存 Codex 设置",()=>{
+            try {
+                GeminiRuntime.SaveCodexSettings(enabled.IsChecked==true,path.Text);
+                feedback.Text="已保存 Codex 设置。";feedback.Foreground=Ink(SuccessHex());
+            } catch(Exception error) {feedback.Text=error.Message;feedback.Foreground=Ink(ErrorHex());}
+            update();
+        });
+        save.HorizontalAlignment=HorizontalAlignment.Left;content.Children.Add(save);
+        content.Children.Add(feedback);content.Children.Add(readiness);
+        var timer=new DispatcherTimer{Interval=TimeSpan.FromSeconds(1)};
+        timer.Tick+=(s,e)=>update();content.Unloaded+=(s,e)=>timer.Stop();
+        panel.Children.Add(Card(content));update();timer.Start();
     }
 }
 }

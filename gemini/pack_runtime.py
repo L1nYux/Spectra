@@ -41,6 +41,12 @@ with ZipFile(output, "w", ZIP_DEFLATED, compresslevel=6) as zip_file:
     zip_file.writestr("python313.zip", stdlib.getvalue(), compress_type=0)
     zip_file.writestr("python313._pth", "python313.zip\n.\nLib/site-packages\nimport site\n")
     zip_file.write(project / "serve.py", "serve.py")
+    zip_file.write(project / "comfy_bridge.py", "comfy_bridge.py")
+    zip_file.write(project / "comfy_tools.json", "comfy_tools.json")
+    zip_file.write(project / "codex_app_server.py", "codex_app_server.py")
+    zip_file.write(project / "codex_bridge.py", "codex_bridge.py")
+    zip_file.write(project / "codex_gemini.py", "codex_gemini.py")
+    zip_file.write(project / "codex_snapshot.py", "codex_snapshot.py")
     for source in sorted(wheel_target.rglob("*")):
         if not source.is_file():
             continue

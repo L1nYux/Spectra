@@ -12,6 +12,7 @@ public sealed class ApprovalRequest {
     public string Id {get;set;} public string Tool {get;set;} public string Summary {get;set;} public string Detail {get;set;}
     public string Diff {get;set;} public bool WorkspaceEdit {get;set;}
     public static ApprovalRequest Create(ToolCallRequest call,ToolContext ctx,ToolSpec spec) {
+        if(spec.Source=="builtin"&&call.Name=="comfyui_control")ComfyToolProvider.PrepareApproval(call,ctx);
         var request=new ApprovalRequest {Id=Guid.NewGuid().ToString("N"),Tool=call.Name,Summary=call.Name,Detail=call.ArgumentsJson,Diff=""};
         if(spec.Source=="builtin"&&call.Name=="command_run") {
             var args=WorkspaceToolProvider.Arguments(call);

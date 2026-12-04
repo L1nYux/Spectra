@@ -1,0 +1,36 @@
+[
+  {
+    "name": "comfyui_query",
+    "description": "Query the local ComfyUI. Start with status, then nodes/models before building a workflow. nodes: name is a class name for full input schema, or a search substring for a bounded list. models: name is a model folder, empty lists folders. history: prompt_id retrieves a job's status, errors and output descriptors; without it lists recent jobs. Poll history after run; submitting is not completion. Local view URLs cannot be opened by remote Gemini; use download then file_read_media.",
+    "write": false,
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "action": {"type": "string", "enum": ["status", "nodes", "models", "queue", "history"]},
+        "name": {"type": "string"},
+        "prompt_id": {"type": "string"},
+        "limit": {"type": "integer", "minimum": 1, "maximum": 100}
+      },
+      "required": ["action"], "additionalProperties": false
+    }
+  },
+  {
+    "name": "comfyui_control",
+    "description": "Control local ComfyUI with desktop approval. run: pass an API-format workflow object OR a project-relative JSON path, optionally overrides={node_id:{input_name:value}}. UI canvas JSON is rejected; export API format in ComfyUI first. Custom/partner nodes may access networks or spend credits: include the complete intended graph for review. Never automatically retry a submission after an ambiguous connection failure; check queue/history first. cancel: delete one pending prompt_id. interrupt: globally stop current execution (requires explicit user intent). free: unload models/free memory. upload: upload a project image path without overwrite. download: copy a history output filename/subfolder from the ComfyUI output directory to a NEW project-relative destination (existing parent required); never overwrites. No install/update/shell access.",
+    "write": true,
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "action": {"type": "string", "enum": ["run", "cancel", "interrupt", "free", "upload", "download"]},
+        "workflow": {"type": "object"},
+        "path": {"type": "string"},
+        "overrides": {"type": "object"},
+        "prompt_id": {"type": "string"},
+        "filename": {"type": "string"},
+        "subfolder": {"type": "string"},
+        "destination": {"type": "string"}
+      },
+      "required": ["action"], "additionalProperties": false
+    }
+  }
+]

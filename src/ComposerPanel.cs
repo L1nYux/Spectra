@@ -73,7 +73,7 @@ public sealed partial class MainWindow {
 
     void OpenComposerMenu(Button button) {
         var menu=new ContextMenu();var chat=Chat;
-        bool available=w.Projects.Find(chat.ProjectId)!=null||w.McpServers.Any(c=>c.Enabled)||ContextManager.HasOnDemandSkills(w,chat);
+        bool available=w.Projects.Find(chat.ProjectId)!=null||w.McpServers.Any(c=>c.Enabled)||ContextManager.HasOnDemandSkills(w,chat)||ComfyAvailable();
         bool modelSupportsTools=!ModelCapabilities.Unsupported(ProjectTemplates.TemplatePreset(w,chat)??w.PresetForCapabilities(),"tools");
         var tools=new MenuItem {Header=modelSupportsTools?"启用工具":"当前预设不支持工具",IsCheckable=true,
             IsChecked=modelSupportsTools&&ToolsEnabled(chat),IsEnabled=available&&modelSupportsTools};

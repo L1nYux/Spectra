@@ -5,7 +5,9 @@
 $ErrorActionPreference = 'Stop'
 
 $root = $PSScriptRoot
-$exe = Join-Path $root 'Spectra.exe'
+$buildDir = Join-Path $root '.build/package'
+[void](New-Item -ItemType Directory -Path $buildDir -Force)
+$exe = Join-Path $buildDir 'Spectra.exe'
 $buildScript = Join-Path $root 'build.ps1'
 
 Write-Host '[1/3] Building Spectra.exe ...'
@@ -19,6 +21,11 @@ $stageDir = Join-Path $releaseRoot 'Spectra-win-x64'
 $zipPath = Join-Path $releaseRoot 'Spectra-win-x64.zip'
 
 Write-Host '[2/3] Staging release folder ...'
+$resolvedReleaseRoot = [IO.Path]::GetFullPath($releaseRoot).TrimEnd([IO.Path]::DirectorySeparatorChar) + [IO.Path]::DirectorySeparatorChar
+if (![IO.Path]::GetFullPath($stageDir).StartsWith($resolvedReleaseRoot, [StringComparison]::OrdinalIgnoreCase) -or
+    ![IO.Path]::GetFullPath($zipPath).StartsWith($resolvedReleaseRoot, [StringComparison]::OrdinalIgnoreCase)) {
+    throw 'Release outputs must stay inside the repository release directory.'
+}
 if (Test-Path -LiteralPath $stageDir) {
     Remove-Item -LiteralPath $stageDir -Recurse -Force
 }
@@ -48,6 +55,11 @@ $modelsTip = @"
 $readmeSrc = Join-Path $root 'README.md'
 if (Test-Path -LiteralPath $readmeSrc) {
     Copy-Item -LiteralPath $readmeSrc -Destination (Join-Path $stageDir 'README.md')
+}
+$docsDir = Join-Path $stageDir 'docs'
+[void](New-Item -ItemType Directory -Path $docsDir)
+foreach ($name in @('comfyui.md','codex-integration-architecture.md')) {
+    Copy-Item -LiteralPath (Join-Path $root ('docs/' + $name)) -Destination (Join-Path $docsDir $name)
 }
 
 $quickStart = @"
@@ -84,6 +96,10 @@ Spectra · 光谱工作台  快速上手指南
    - Alt + ↑ / ↓      在长对话消息间快速跳转
 
 更多图文功能介绍请查看同目录下的 README.md。
+
+v1.1.0 新增 ComfyUI 连接与 Codex 只读审查实验接入。
+ComfyUI 用法见 docs/comfyui.md。
+Codex 正式执行仍待 Windows 隔离后端就绪，请查看控制台提示及 docs/codex-integration-architecture.md。
 "@
 [IO.File]::WriteAllText((Join-Path $stageDir '快速开始.txt'), $quickStart, (New-Object System.Text.UTF8Encoding($true)))
 

@@ -795,6 +795,7 @@ public sealed partial class MainWindow {
             }
             panel.Children.Add(Card(sec));
         }
+        BuildComfySettings(panel);
         BuildMcpSettings(panel);
     }
 

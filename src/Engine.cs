@@ -153,6 +153,8 @@ public static class Engine {
             tools.Hooks=hooks;
             tools.Trace=trace;tools.ProtectedModelKey=p.ProtectedKey;
             var registry=new ToolRegistry();
+            try {var comfy=ComfyConfig.Load();if(comfy.Enabled(w.Mode))registry.Add(new ComfyToolProvider(comfy));}
+            catch(Exception error){tools.Warnings.Add("ComfyUI："+error.Message);}
             registry.Add(new SkillTool(ContextManager.OnDemand(w,chat)));
             tools.Project=w.Projects.Find(chat.ProjectId);
             if(tools.Project!=null)registry.Add(new WorkspaceToolProvider());

@@ -14,6 +14,7 @@ using System.Security.Cryptography;
 using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
+using Microsoft.Win32.SafeHandles;
 
 namespace L1nyux {
 public sealed class GeminiConfig {
@@ -35,10 +36,13 @@ public sealed class GeminiRuntime : IDisposable {
     static readonly string Root=Path.Combine(Path.GetDirectoryName(Store.DirectoryFor(Space.Local)),"gemini");
     static readonly string SettingsPath=Path.Combine(Root,"settings.json");
     static readonly string ProjectsPath=Path.Combine(Root,"projects.json");
+    static readonly string CodexDirectory=Path.Combine(Root,"codex");
     readonly string instance=Guid.NewGuid().ToString("N");
     Process lsm,tunnel;
+    SafeFileHandle lsmTree;
     Socket portReservation;
     string liveState;
+    string codexControl;
     public string LiveOrigin {get;private set;}
     public int LivePort {get;private set;}
 
@@ -46,9 +50,9 @@ public sealed class GeminiRuntime : IDisposable {
         return (File.Exists(SettingsPath) ? Store.Json().Deserialize<GeminiConfig>(File.ReadAllText(SettingsPath)) : null) ?? new GeminiConfig();
     }
     public static ProjectBook LoadProjects() {
-        var book=File.Exists(ProjectsPath)?Store.Json().Deserialize<ProjectBook>(File.ReadAllText(ProjectsPath)):null;
-        if(book!=null)return book;
-        book=new ProjectBook();
+        var stored=ReadProjects();
+        if(stored!=null)return new ProjectBook {Items=stored.Items??new List<Project>(),Selected=stored.Selected};
+        var book=new ProjectBook();
         var legacy=Load().Project;
         if(!String.IsNullOrWhiteSpace(legacy) && Directory.Exists(legacy)) {
             try {book.Selected=book.Add(Path.GetFileName(legacy.TrimEnd('\\')),legacy).Id;}
@@ -57,7 +61,87 @@ public sealed class GeminiRuntime : IDisposable {
         }
         return book;
     }
-    public static void SaveProjects(ProjectBook book) {Store.WriteFile(ProjectsPath,Store.Json().Serialize(book));}
+    sealed class ProjectFile {
+        public string Selected {get;set;}
+        public List<Project> Items {get;set;}
+        public string Generation {get;set;}
+    }
+    static ProjectFile ReadProjects() {
+        return File.Exists(ProjectsPath)?Store.Json().Deserialize<ProjectFile>(File.ReadAllText(ProjectsPath)):null;
+    }
+    static string PersistProjects(ProjectBook book) {
+        var previous=ReadProjects();
+        var old=previous==null||previous.Items==null?null:previous.Items.FirstOrDefault(p=>p.Id==previous.Selected);
+        var active=book.Find(book.Selected);
+        string path=active==null?null:ValidateProject(active.Path);
+        string generation=previous!=null && previous.Selected==book.Selected &&
+            String.Equals(old==null?null:old.Path,path,StringComparison.OrdinalIgnoreCase) && !String.IsNullOrEmpty(previous.Generation)
+            ? previous.Generation : Guid.NewGuid().ToString("N");
+        Store.WriteFile(ProjectsPath,Store.Json().Serialize(new ProjectFile{Selected=book.Selected,Items=book.Items,Generation=generation}));
+        return generation;
+    }
+    public static void SaveProjects(ProjectBook book) {PersistProjects(book);}
+
+    internal sealed class CodexSettings {
+        public bool Enabled {get;set;}
+        public string Executable {get;set;}
+        public string Sha256 {get;set;}
+        public string Revision {get;set;}
+    }
+    internal sealed class CodexTask {
+        public string job_id {get;set;}
+        public int round {get;set;}
+        public string status {get;set;}
+        public string title {get;set;}
+        public string project_id {get;set;}
+        public string reason {get;set;}
+        public string result {get;set;}
+        public string approval_id {get;set;}
+    }
+    internal sealed class CodexSnapshot {
+        public string instance {get;set;}
+        public List<Dictionary<string,object>> approvals {get;set;}
+        public List<CodexTask> tasks {get;set;}
+        public string unavailable {get;set;}
+    }
+    static string CodexSettingsPath {get{return Path.Combine(CodexDirectory,"settings.json");}}
+    internal static CodexSettings LoadCodexSettings() {
+        return ReadLocalJson<CodexSettings>(CodexSettingsPath) ?? new CodexSettings();
+    }
+    internal static void SaveCodexSettings(bool enabled,string executable) {
+        var previous=LoadCodexSettings();
+        string path=String.IsNullOrWhiteSpace(executable)?null:executable.Trim();
+        string digest=path==previous.Executable?previous.Sha256:null;
+        if(enabled) {
+            if(path==null)throw new ArgumentException("请先选择信任的官方 codex.exe。");
+            path=LocalRuntime.ValidateLocalPath(executable);
+            if(!String.Equals(Path.GetFileName(path),"codex.exe",StringComparison.OrdinalIgnoreCase))
+                throw new ArgumentException("请选择信任的官方 codex.exe。");
+            using(var sha=SHA256.Create())
+            using(var stream=File.OpenRead(path))
+                digest=BitConverter.ToString(sha.ComputeHash(stream)).Replace("-","").ToLowerInvariant();
+        }
+        if(previous.Enabled==enabled&&previous.Executable==path&&previous.Sha256==digest)return;
+        Store.WriteFile(CodexSettingsPath,Store.Json().Serialize(new CodexSettings{
+            Enabled=enabled,Executable=path,Sha256=digest,Revision=Guid.NewGuid().ToString("N")
+        }));
+    }
+    static T ReadLocalJson<T>(string path) where T:class {
+        try {
+            using(var stream=new FileStream(path,FileMode.Open,FileAccess.Read,FileShare.ReadWrite|FileShare.Delete))
+            using(var reader=new StreamReader(stream))return Store.Json().Deserialize<T>(reader.ReadToEnd());
+        } catch(IOException){return null;}
+        catch(UnauthorizedAccessException){return null;}
+        catch(ArgumentException){return null;}
+        catch(InvalidOperationException){return null;}
+    }
+    internal static CodexSnapshot ReadCodexSnapshot() {return ReadLocalJson<CodexSnapshot>(Path.Combine(CodexDirectory,"desktop.json"));}
+    internal bool OwnsCodexSnapshot(CodexSnapshot snapshot) {return Running&&snapshot!=null&&snapshot.instance==instance;}
+    internal void CancelCodex(CodexTask task) {
+        Guid id;
+        if(codexControl==null||!Running||!Guid.TryParseExact(task.job_id,"N",out id)||task.round<1||task.round>2)return;
+        Store.WriteFile(Path.Combine(codexControl,"cancel-"+id.ToString("N")+"-"+task.round+".json"),"{}");
+    }
     public static string ValidateOrigin(string value) {
         Uri uri;
         if(!Uri.TryCreate((value??"").Trim(),UriKind.Absolute,out uri) || uri.Scheme!="https" ||
@@ -217,10 +301,7 @@ public sealed class GeminiRuntime : IDisposable {
     }
     public void SetProjects(ProjectBook book) {
         if(liveState==null)return;
-        var active=book.Find(book.Selected);
-        if(active!=null)ValidateProject(active.Path);
-        var old=ReadScope();
-        string revision=old.Active==book.Selected && old.Version!=null ? old.Version : Guid.NewGuid().ToString("N");
+        string revision=PersistProjects(book);
         Store.WriteFile(Path.Combine(liveState,"project-scope.json"),Store.Json().Serialize(
             new ScopeFile {Active=book.Selected,Version=revision,Projects=book.Items}));
         var pending=PendingProject();
@@ -230,10 +311,6 @@ public sealed class GeminiRuntime : IDisposable {
         public string Active {get;set;}
         public string Version {get;set;}
         public List<Project> Projects {get;set;}
-    }
-    ScopeFile ReadScope() {
-        var file=Path.Combine(liveState,"project-scope.json");
-        return File.Exists(file)?Store.Json().Deserialize<ScopeFile>(File.ReadAllText(file)):new ScopeFile();
     }
     public string PendingProject() {
         if(liveState==null)return null;
@@ -256,11 +333,11 @@ public sealed class GeminiRuntime : IDisposable {
     public List<Dictionary<string,object>> PendingCommands() {
         if(liveState==null)return new List<Dictionary<string,object>>();
         var path=Path.Combine(liveState,"pending-approvals.json");
-        try {
-            if(File.Exists(path))return Store.Json().Deserialize<List<Dictionary<string,object>>>(File.ReadAllText(path))
-                .Where(q=>new[]{"command_run","file_write"}.Contains(Convert.ToString(q["kind"]))).ToList();
-        }catch(IOException){}catch(ArgumentException){}
-        return new List<Dictionary<string,object>>();
+        var pending=(ReadLocalJson<List<Dictionary<string,object>>>(path)??new List<Dictionary<string,object>>())
+            .Where(q=>new[]{"command_run","file_write","comfyui_control"}.Contains(Convert.ToString(q["kind"]))).ToList();
+        var codex=ReadCodexSnapshot();
+        if(OwnsCodexSnapshot(codex)&&codex.approvals!=null)pending.AddRange(codex.approvals);
+        return pending;
     }
     internal List<Dictionary<string,object>> UndecidedCommands() {
         var pending=PendingCommands();
@@ -276,11 +353,13 @@ public sealed class GeminiRuntime : IDisposable {
         catch(UnauthorizedAccessException){return pending;}
     }
     public void DecideCommand(string id,ApprovalDecision decision) {
-        if(liveState==null||!PendingCommands().Any(q=>Convert.ToString(q["id"])==id))return;
+        if(liveState==null)return;
+        var current=new HashSet<string>(PendingCommands().Select(q=>Convert.ToString(q["id"])));
+        if(!current.Contains(id))return;
         var path=Path.Combine(liveState,"approval-decisions.json");
         var decisions=File.Exists(path)?Store.Json().Deserialize<List<Dictionary<string,object>>>(File.ReadAllText(path)):new List<Dictionary<string,object>>();
-        var current=new HashSet<string>(PendingCommands().Select(q=>Convert.ToString(q["id"])));
-        decisions.RemoveAll(d=>!current.Contains(Convert.ToString(d["id"]))||Convert.ToString(d["id"])==id);
+        if(decisions.Any(d=>Convert.ToString(d["id"])==id))return;
+        decisions.RemoveAll(d=>!current.Contains(Convert.ToString(d["id"])));
         decisions.Add(new Dictionary<string,object>{{"id",id},{"approved",decision.Approved},{"reason",Diagnostics.SafeText(decision.Reason)}});
         Store.WriteFile(path,Store.Json().Serialize(decisions));
     }
@@ -295,7 +374,11 @@ public sealed class GeminiRuntime : IDisposable {
         using(var stream=Assembly.GetExecutingAssembly().GetManifestResourceStream("GeminiWorkstyle.md"))
         using(var reader=new StreamReader(stream))return reader.ReadToEnd();
     }
-    static string ExpandRuntime() {
+    static readonly object runtimeGate=new object();
+    internal static string ExpandRuntime() {
+        lock(runtimeGate)return ExpandRuntimeCore();
+    }
+    static string ExpandRuntimeCore() {
         using(var stream=Assembly.GetExecutingAssembly().GetManifestResourceStream("GeminiRuntime.zip"))
         using(var sha=SHA256.Create()) {
             if(stream==null)throw new InvalidOperationException("安装包缺少 Gemini 本地组件。");
@@ -388,13 +471,20 @@ public sealed class GeminiRuntime : IDisposable {
         if(projects!=null) {
             SetProjects(projects);ClearProjectRequest();
             info.EnvironmentVariables["L1NYUX_PROJECT_STATE"]=liveState;
-        } else info.EnvironmentVariables.Remove("L1NYUX_PROJECT_STATE");
+            info.EnvironmentVariables["SPECTRA_CODEX_DIRECTORY"]=CodexDirectory;
+            codexControl=Path.Combine(liveState,"codex-control-"+instance);
+        } else {
+            info.EnvironmentVariables.Remove("L1NYUX_PROJECT_STATE");
+            info.EnvironmentVariables.Remove("SPECTRA_CODEX_DIRECTORY");
+        }
         info.EnvironmentVariables["L1NYUX_INSTANCE"]=instance;
         info.EnvironmentVariables["L1NYUX_REQUIRE_WRITE_APPROVAL"]="1";
+        info.EnvironmentVariables["SPECTRA_COMFY_SETTINGS"]=ComfyConfig.SettingsPath;
         var tail=new DiagnosticTail();
         // Keep the port exclusive until Python is ready to take over the bind.
         ReleasePort();
         lsm=Launch(info,"gemini.lsm",tail,environment["OAUTH_ADMIN_PIN"],environment["OAUTH_JWT_SECRET"]);
+        if(codexControl!=null)lsmTree=ProcessGuard.AttachScoped(lsm);
         using(var client=new HttpClient(new HttpClientHandler {UseProxy=false,AllowAutoRedirect=false})) {
             client.Timeout=TimeSpan.FromSeconds(2);
             bool ready=false;
@@ -445,8 +535,26 @@ public sealed class GeminiRuntime : IDisposable {
         try {StopProcess(tunnel);}
         finally {
             tunnel=null;
-            try {StopProcess(lsm);}
-            finally {ReleasePort();lsm=null;liveState=null;LiveOrigin=null;LivePort=0;}
+            try {
+                if(codexControl!=null&&lsm!=null&&!lsm.HasExited) {
+                    try {
+                        Store.WriteFile(Path.Combine(codexControl,"stop.json"),"{}");
+                        lsm.WaitForExit(8500);
+                    } catch(IOException){}catch(UnauthorizedAccessException){}
+                }
+            } finally {
+                try {StopProcess(lsm);}
+                finally {
+                    if(lsmTree!=null)lsmTree.Dispose();
+                    if(codexControl!=null) {
+                        try {
+                            foreach(var path in Directory.EnumerateFiles(codexControl,"*.json"))File.Delete(path);
+                            Directory.Delete(codexControl);
+                        } catch(IOException){}catch(UnauthorizedAccessException){}
+                    }
+                    ReleasePort();lsm=null;lsmTree=null;liveState=null;codexControl=null;LiveOrigin=null;LivePort=0;
+                }
+            }
         }
     }
 }

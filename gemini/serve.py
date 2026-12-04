@@ -5,6 +5,7 @@ from tempfile import NamedTemporaryFile
 from threading import Lock, RLock, Thread
 from functools import wraps
 from datetime import datetime, timezone
+from contextlib import asynccontextmanager
 from uuid import uuid4
 import fnmatch
 import base64
@@ -18,6 +19,10 @@ import os
 import json
 import re
 import stat
+from typing import Literal
+
+from comfy_bridge import Client as ComfyClient, TOOLS as COMFY_TOOLS, save_new_file
+from codex_gemini import GeminiCodex, oauth_owner
 
 from mcp.server.fastmcp import FastMCP
 from mcp.server.transport_security import TransportSecuritySettings
@@ -25,6 +30,7 @@ from mcp.types import AudioContent, BlobResourceContents, CallToolResult, Embedd
 from starlette.applications import Starlette
 from starlette.responses import JSONResponse, Response
 from starlette.routing import Mount, Route
+from pydantic import StrictInt
 import uvicorn
 from local_shell_mcp import oauth
 from local_shell_mcp.auth import AuthMiddleware, RequestBodyLimitMiddleware, current_principal, require_scopes
@@ -142,7 +148,11 @@ class Workspace:
     @staticmethod
     def read_bytes(target):
         with target.open("rb") as stream:
-            data = stream.read(MAX_TEXT + 1)
+            return Workspace.read_text_stream(stream)
+
+    @staticmethod
+    def read_text_stream(stream):
+        data = stream.read(MAX_TEXT + 1)
         if len(data) > MAX_TEXT or b"\x00" in data:
             raise ValueError("Only UTF-8 project text up to 256 KiB is supported.")
         try:
@@ -199,16 +209,19 @@ class Workspace:
                     temp.unlink(missing_ok=True)
             return {"path": path, "revision": self.revision(data), "bytes": len(data)}
 
-    def walk(self, path="."):
+    def walk(self, path=".", *, check=None, read_ignore=None):
         root = self.path(path, directory=True)
         ignore = pathspec.GitIgnoreSpec.from_lines([])
         gitignore = self.root / ".gitignore"
         if gitignore.exists():
             ordinary(gitignore, check_hidden=False)
-            ignore = pathspec.GitIgnoreSpec.from_lines(self.read_bytes(gitignore).decode("utf-8-sig").splitlines())
+            data = (read_ignore or self.read_bytes)(gitignore)
+            ignore = pathspec.GitIgnoreSpec.from_lines(data.decode("utf-8-sig").splitlines())
         count = 0
         for folder, dirs, files in os.walk(root, followlinks=False):
             def allowed(name, directory):
+                if check is not None:
+                    check()
                 item = Path(folder) / name
                 try:
                     ordinary(item)
@@ -349,7 +362,7 @@ def run_command(executable, args, cwd, timeout_sec=30, limit=65536):
             "truncated": truncated[0], "timed_out": timed_out, "duration_ms": int((time.monotonic()-started)*1000)}
 
 
-def build_app():
+def build_app(*, codex_isolation=None, on_stop=None):
     settings = get_settings()
     validate_public_oauth_configuration(settings)
     if (settings.auth_mode != "oauth" or settings.auth_bypass_localhost
@@ -363,7 +376,7 @@ def build_app():
     file_requests = {}
 
     def scope():
-        data = json.loads((state / "project-scope.json").read_text(encoding="utf-8"))
+        data = json.loads((state / "project-scope.json").read_text(encoding="utf-8-sig"))
         selected = next((p for p in data["Projects"] if p["Id"] == data["Active"]), {})
         return {"id": selected.get("Id"), "name": selected.get("Name"),
                 "path": selected.get("Path"), "revision": data["Version"]}, data["Projects"]
@@ -396,6 +409,7 @@ def build_app():
         if user is None:
             raise ValueError("OAuth authorization is required.")
         require_scopes(user, [scope])
+        return user
 
     audit_lock = Lock()
     command_lock = project_lock
@@ -453,6 +467,48 @@ def build_app():
                 except (OSError, ValueError, KeyError):
                     pass
         return invoke
+
+    def codex_project():
+        active, _ = scope()
+        return Workspace(active["path"], active["revision"]), active["id"], active["revision"]
+
+    codex_directory = os.environ.get("SPECTRA_CODEX_DIRECTORY")
+    codex = GeminiCodex(Path(codex_directory), state, os.environ.get("L1NYUX_INSTANCE", "standalone"),
+                        codex_project, atomic_json, codex_isolation, on_stop) if state and codex_directory else None
+
+    def codex_call(permission, operation, *args):
+        owner = oauth_owner(check(permission))
+        if codex is None:
+            return {"status": "local_unavailable", "reason": "Start the bridge from Spectra with an active project."}
+        return codex.call(operation, owner, *args)
+
+    codex_submit = ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=True, openWorldHint=True)
+    codex_stop = ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=True, openWorldHint=False)
+
+    @mcp.tool(annotations=codex_submit, structured_output=True)
+    @audited
+    def codex_dispatch(request_id: str, title: str, prompt: str) -> dict[str, object]:
+        """Request a read-only Codex review of the active project. Use a unique request_id and reuse it for retries.
+        Approve the full prompt in Spectra, then use codex_status with the returned job_id."""
+        return codex_call("shell:write", "submit", request_id, title, prompt)
+
+    @mcp.tool(annotations=read_only, structured_output=True)
+    @audited
+    def codex_status(job_id: str, after_seq: StrictInt = 0) -> dict[str, object]:
+        """Read the latest round and bounded summary. Poll briefly and use next_seq to fetch later events."""
+        return codex_call("shell:read", "status", job_id, after_seq)
+
+    @mcp.tool(annotations=codex_submit, structured_output=True)
+    @audited
+    def codex_followup(job_id: str, request_id: str, expected_round: StrictInt, prompt: str) -> dict[str, object]:
+        """Request one follow-up in the completed Codex thread. This requires a new desktop approval."""
+        return codex_call("shell:write", "followup", job_id, request_id, expected_round, prompt)
+
+    @mcp.tool(annotations=codex_stop, structured_output=True)
+    @audited
+    def codex_cancel(job_id: str, expected_round: StrictInt) -> dict[str, object]:
+        """Cancel a pending round or request a stop. Poll codex_status for a running round's terminal state."""
+        return codex_call("shell:write", "cancel", job_id, expected_round)
 
     if state is not None:
         @mcp.tool(annotations=read_only, structured_output=True)
@@ -631,6 +687,84 @@ def build_app():
         directory.mkdir(parents=True, exist_ok=True)
         return directory
 
+    def comfy_connection():
+        config_path = os.environ.get("SPECTRA_COMFY_SETTINGS")
+        config = json.loads(Path(config_path).read_text(encoding="utf-8")) if config_path and Path(config_path).exists() else {}
+        if not config.get("Gemini", True):
+            raise ValueError("Gemini 模式的 ComfyUI 连接已禁用。")
+        return ComfyClient(config.get("Url", "http://127.0.0.1:8188"))
+
+    def comfy_read(path, maximum):
+        target = current().path(path)
+        with target.open("rb") as stream:
+            data = stream.read(maximum + 1)
+        if not data or len(data) > maximum:
+            raise ValueError("文件为空或超过大小限制。")
+        return data
+
+    def comfy_save(path, data):
+        target = current().path(path, create=True)
+        # Parent must already exist; no implicit directory creation by a download.
+        if not target.parent.is_dir():
+            raise ValueError("请先创建下载目标的父目录。")
+        save_new_file(target, data)
+
+    @mcp.tool(annotations=read_only, structured_output=True, description=COMFY_TOOLS[0]["description"])
+    @audited
+    def comfyui_query(action: Literal["status", "nodes", "models", "queue", "history"], name: str = "",
+                      prompt_id: str = "", limit: int = 20) -> dict[str, object]:
+        check("shell:read")
+        return comfy_connection().execute("comfyui_query", {"action": action, "name": name, "prompt_id": prompt_id, "limit": limit})
+
+    @mcp.tool(annotations=write, structured_output=True, description=COMFY_TOOLS[1]["description"])
+    @audited
+    def comfyui_control(action: Literal["run", "cancel", "interrupt", "free", "upload", "download"],
+                        workflow: dict | None = None, path: str = "", overrides: dict | None = None,
+                        prompt_id: str = "", filename: str = "", subfolder: str = "", destination: str = "") -> dict[str, object]:
+        check("shell:write")
+        with command_lock:
+            connection = comfy_connection()
+            args = {"action": action, "path": path, "prompt_id": prompt_id, "filename": filename,
+                    "subfolder": subfolder, "destination": destination}
+            if workflow is not None:
+                args["workflow"] = workflow
+            if overrides is not None:
+                args["overrides"] = overrides
+            if action == "run" and path:
+                if workflow:
+                    raise ValueError("workflow 与 path 须二选一。")
+                args["workflow"] = json.loads(comfy_read(path, 1024 * 1024).decode("utf-8-sig"))
+                args.pop("path")
+            if action == "download":
+                target = current().path(destination, create=True)
+                if target.exists() or not target.parent.is_dir():
+                    raise ValueError("下载目标须为已有项目目录中的新文件。")
+            if action == "upload":
+                # Bind approval to these exact source bytes, not just a mutable path.
+                source_hash = sha256(comfy_read(path, 16 * 1024 * 1024)).hexdigest()
+            else:
+                source_hash = None
+            if len(json.dumps(args).encode("utf-8")) > 1024 * 1024:
+                raise ValueError("请求超过审批队列大小限制，请缩小工作流。")
+            id = enqueue("comfyui_control", "ComfyUI · " + action,
+                         {"tool": "comfyui_control", "url": connection.url, "arguments": args, "source_hash": source_hash})
+            return {"id": id, "status": "pending", "message": "Approve in Spectra, then call command_poll(id)."}
+
+    def comfy_action(request):
+        detail = request["detail"]
+        connection = comfy_connection()
+        if connection.url != detail["url"]:
+            raise ValueError("ComfyUI 地址在审批后已改变，请重新申请。")
+        args = detail["arguments"]
+        if args.get("action") == "upload":
+            data = comfy_read(args["path"], 16 * 1024 * 1024)
+            if sha256(data).hexdigest() != detail.get("source_hash"):
+                raise ValueError("上传文件在审批后已改变，请重新申请。")
+            reader = lambda _path, _maximum: data
+        else:
+            reader = comfy_read
+        return connection.execute("comfyui_control", args, reader, comfy_save)
+
     def active_scope():
         return scope()[0] if state else {"id": "workspace", "revision": "workspace"}
 
@@ -769,7 +903,7 @@ def build_app():
             queue_path = directory / "pending-approvals.json"
             queue = json.loads(queue_path.read_text(encoding="utf-8")) if queue_path.exists() else []
             request = next((q for q in queue if q["id"] == id), None)
-            if not request:
+            if not request or request.get("kind") not in ("command_run", "file_write", "comfyui_control"):
                 raise ValueError("Unknown or already consumed approval id.")
             decision_path = directory / "approval-decisions.json"
             decisions = json.loads(decision_path.read_text(encoding="utf-8")) if decision_path.exists() else []
@@ -793,7 +927,15 @@ def build_app():
             else:
                 # Consume before execution: restarting cannot execute the command twice.
                 atomic_json(queue_path, [q for q in queue if q["id"] != id])
-                if request["kind"] == "file_write":
+                if request["kind"] == "comfyui_control":
+                    # Consume first and cache errors too; polling must not submit twice.
+                    try:
+                        output = comfy_action(request)
+                        result = {"id": id, "status": "ok", "result": output}
+                    except Exception as error:
+                        result = {"id": id, "status": "error", "error": str(error)}
+                    write_audit(audit_scope, tool, path, result["status"])
+                elif request["kind"] == "file_write":
                     try:
                         result, stats = file_action(id, request)
                     except Exception:
@@ -830,8 +972,17 @@ def build_app():
         return Response(status_code=405, headers={"Allow": "POST"})
 
     inner = mcp.streamable_http_app()
+    @asynccontextmanager
+    async def lifespan(app):
+        async with inner.router.lifespan_context(app):
+            if codex is None:
+                yield
+            else:
+                async with codex.lifespan():
+                    yield
+
     app = Starlette(
-        lifespan=inner.router.lifespan_context,
+        lifespan=lifespan,
         routes=[
             Route("/healthz", lambda req: JSONResponse({"ok": True, "instance": os.environ.get("L1NYUX_INSTANCE", "")})),
             Route("/.well-known/oauth-protected-resource/mcp", oauth.oauth_protected_resource),
@@ -854,4 +1005,7 @@ def build_app():
 
 if __name__ == "__main__":
     settings = get_settings()
-    uvicorn.run(build_app(), host=settings.host, port=settings.port, proxy_headers=False, access_log=False)
+    config = uvicorn.Config(None, host=settings.host, port=settings.port, proxy_headers=False, access_log=False)
+    server = uvicorn.Server(config)
+    config.app = build_app(on_stop=lambda: setattr(server, "should_exit", True))
+    server.run()
