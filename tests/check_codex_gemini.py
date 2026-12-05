@@ -10,7 +10,7 @@ from pathlib import Path
 import site
 import sys
 from tempfile import TemporaryDirectory
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 for directory in os.environ.get("PYTHONPATH", "").split(os.pathsep):
     if directory:
@@ -26,6 +26,53 @@ import serve
 
 ORIGIN = "https://mcp.example.test"
 RESOURCE = ORIGIN + "/mcp"
+
+
+def wait_for_snapshot(snapshot, check, timeout=8):
+    last_read_error = None
+
+    def lookup():
+        nonlocal last_read_error
+        try:
+            text = snapshot.read_text(encoding="utf-8")
+        except (FileNotFoundError, PermissionError) as error:
+            # Windows may briefly deny reads while the publisher replaces the file.
+            last_read_error = error
+            return None
+        last_read_error = None
+        return check(json.loads(text))
+
+    try:
+        return wait_for(lookup, timeout=timeout)
+    except AssertionError:
+        if last_read_error is not None:
+            raise AssertionError(f"Could not read desktop snapshot: {snapshot}") from last_read_error
+        raise
+
+
+def verify_snapshot_polling():
+    snapshot = Mock()
+    snapshot.read_text.side_effect = [FileNotFoundError(), PermissionError(), '{"ready": false}', '{"ready": true}']
+    assert wait_for_snapshot(snapshot, lambda data: data["ready"])
+    assert snapshot.read_text.call_count == 4
+
+    snapshot.read_text.side_effect = PermissionError("persistent denial")
+    try:
+        wait_for_snapshot(snapshot, lambda data: True, timeout=0.03)
+    except AssertionError as error:
+        assert isinstance(error.__cause__, PermissionError)
+    else:
+        raise AssertionError("Persistent snapshot denial did not time out.")
+
+    snapshot.read_text.side_effect = None
+    snapshot.read_text.return_value = "invalid JSON"
+    try:
+        wait_for_snapshot(snapshot, lambda data: True)
+    except json.JSONDecodeError:
+        pass
+    else:
+        raise AssertionError("Malformed snapshot JSON was ignored.")
+    print("PASS snapshot polling retries transient file errors, bounds persistent denial and rejects malformed JSON")
 
 
 def verify(root):
@@ -103,13 +150,12 @@ def verify(root):
         raise AssertionError("An invalid Codex call succeeded.")
 
     def approval(job, number=1):
-        def lookup():
-            data = json.loads(snapshot.read_text(encoding="utf-8"))
+        def lookup(data):
             for item in data["approvals"]:
                 match = next((t for t in data["tasks"] if t["job_id"] == job and t["round"] == number), None)
                 if match and item["id"] == match["approval_id"]:
                     return item
-        return wait_for(lookup)
+        return wait_for_snapshot(snapshot, lookup)
 
     def decide(id, approved=True):
         serve.atomic_json(decisions, [{"id": id, "approved": approved}])
@@ -198,8 +244,8 @@ def verify(root):
                 scope("two", "v2")
                 must_fail(lambda: status(isolated), "Unknown task.")
                 decide(old_approval["id"])
-                wait_for(lambda: any(t["job_id"] == isolated and t["status"] == "denied"
-                                     for t in json.loads(snapshot.read_text(encoding="utf-8"))["tasks"]))
+                wait_for_snapshot(snapshot, lambda data: any(t["job_id"] == isolated and t["status"] == "denied"
+                                                            for t in data["tasks"]))
                 scope("one", "v3")
                 sensitive = dispatch("directory", "Review", "Inspect original directory")["job_id"]
                 old_approval = approval(sensitive)
@@ -207,8 +253,8 @@ def verify(root):
                 project.mkdir()
                 must_fail(lambda: status(sensitive), "Unknown task.")
                 decide(old_approval["id"])
-                wait_for(lambda: any(t["job_id"] == sensitive and t["status"] == "denied"
-                                     for t in json.loads(snapshot.read_text(encoding="utf-8"))["tasks"]))
+                wait_for_snapshot(snapshot, lambda data: any(t["job_id"] == sensitive and t["status"] == "denied"
+                                                            for t in data["tasks"]))
                 assert len(fixture.processes) == 2
 
                 fixture.mode = "cancel"
@@ -236,8 +282,8 @@ def verify(root):
                 wait_for(lambda: status(setting_job)["status"] == "running")
                 settings(False, "s2")
                 assert status(setting_job)["status"] == "local_unavailable"
-                wait_for(lambda: any(t["job_id"] == setting_job and t["status"] == "stopping"
-                                     for t in json.loads(snapshot.read_text(encoding="utf-8"))["tasks"]))
+                wait_for_snapshot(snapshot, lambda data: any(t["job_id"] == setting_job and t["status"] == "stopping"
+                                                            for t in data["tasks"]))
                 (root / "release").touch()
                 wait_for(lambda: fixture.processes[-1].poll() is not None)
                 (root / "release").unlink()
@@ -262,5 +308,6 @@ def verify(root):
 
 
 if __name__ == "__main__":
+    verify_snapshot_polling()
     with TemporaryDirectory() as directory:
         verify(Path(directory).resolve())
