@@ -2,7 +2,7 @@
 
 ## 1. 目标与版本范围
 
-在 Spectra 的「Gemini 网页」模式中，Gemini 能把当前工程里的代码审查任务交给本机 Codex。用户在 Spectra 查看任务和审批，Gemini 用任务 ID 查询结果、停止任务，或在原 Codex 线程发起复查。第一版交付只读项目审查，后续版本可让 Codex 提议补丁，由 Spectra 审批后写入并生成回滚检查点。
+在 Spectra 的「Gemini 网页」模式中，Gemini 能把当前工程的审查或单文件改动任务交给本机 Codex。审查支持停止和在原 Codex 线程复查。改动支持在任务中心预览差异、独立审批应用和从「最近改动」回滚。Gemini 用任务 ID 查询结果。
 
 上游 agy-whip-codex 提供 Codex App Server 协议交互及任务生命周期的参考。Spectra 现有的 Python 桥接和 WPF 桌面端足以承接这些能力。引入上游实质代码时，把 MIT 许可和版权声明一并保留。首版范围是派发、状态、取消和一次线程续接，默认关闭功能，允许一次只执行一轮。并行 worktree、协作黑板和原插件侧栏留作后续扩展。
 
@@ -33,6 +33,7 @@ flowchart TD
 | 工具 | 输入 | 输出与权限 |
 |---|---|---|
 | `codex_dispatch` | `request_id`、`title`、`prompt` | 立即返回 `job_id`、`round=1` 和 `pending_approval`。需要已验证 OAuth 主体及 `shell:write`。 |
+| `codex_propose_edit` | `request_id`、`title`、`prompt`、`path`、`project_rev` | 为当前工程的一个已有可见文本文件提交方案。需要已验证 OAuth 主体及 `shell:write`。 |
 | `codex_status` | `job_id`，可选 `after_seq` | 返回当前轮次、状态、少量事件、终态结果，以及分页游标。需要 `shell:read`、任务归属和仍然有效的工程范围。 |
 | `codex_followup` | `job_id`、`request_id`、`expected_round`、`prompt` | 已完成的任务最多续接一次。返回新轮次的 `pending_approval`，审批后复用原线程。需要 `shell:write`。 |
 | `codex_cancel` | `job_id`、`expected_round` | 所有权通过后，撤销尚未开始的任务或请求停掉运行中的轮次。需要 `shell:write`。重复取消返回当前状态。 |
@@ -70,7 +71,9 @@ stateDiagram-v2
 
 Codex App Server 的 `readOnly` 默认读权限可以是全盘。`cwd` 只确定工作目录。首版必须以可验证的 Windows 权限配置控制项目外读取、工作区写入和工具网络访问，拒绝授权升级和超出配置的请求。用明确的受支持版本、受控 Codex 配置和可执行文件探测作为开启条件。清空不必要的继承环境，隔离其他 MCP、hooks 和凭据配置，凭据由本机受支持的登录流程管理。项目范围与 Spectra 的敏感文件规则须经实测，必要时只给 Codex 一个通过现有边界读取、由 Spectra 生成的审查副本。若真机无法证明隔离，生产环境保持关闭并显示原因。
 
-后续写入优先采用「Codex 生成结构化变更建议，Spectra 校验并应用」。沿用 `serve.py` 的 `file_write`、`file_edit` 审批与文件版本校验；需要多文件原子化时先补独立事务方案。预览和应用绑定同一份变更内容，版本冲突时停止，按既有检查点记录并验证回滚。真实写入通过 Spectra 的工作区入口，Codex 全程维持只读。测试命令继续走 Spectra 原有审批。若将来要让 Codex 直接写项目，那是另一档能力，需要单独验证文件审批、写入隔离及回滚覆盖。
+Gemini 通过 `project_list` 确认当前工程和代次，得到用户对方案的确认后调用 `codex_propose_edit`。第一次本机审批确认任务书、目标文件和发给模型的内容。Codex 使用同一套 MXC 只读副本，返回包含摘要和连续替换片段的 JSON。Spectra 只接受目标文件中的唯一匹配，用副本原始字节计算版本和应用后的哈希，并保存待审批差异。
+
+第二次审批展示同一份差异。Spectra 重新验证当前工程、目录身份、文件版本和应用后的哈希，再通过现有 `file_edit` 及恢复日志执行。检查点完成后 `codex_status` 报告 `change_status=applied` 及检查点 ID。该状态记录应用结果，回滚通过「最近改动」操作。已经生成的提案可在相同工程代次的桥接重启后继续审查。曾开始应用的提案按恢复日志核对实际文件，保留冲突，避免重复应用。测试命令继续走 Spectra 原有审批。多文件事务、新建、删除和移动留待后续。
 
 ## 5. 设计验证与发布门槛
 
@@ -146,6 +149,53 @@ Spectra 在具名配置模式下先检查 Windows 沙箱就绪状态和权限配
 ### ego-browser 真实模型验收（2026-12-05）
 
 在已登录 Gemini 的 ego-browser 中授权临时 QA 连接器。Gemini 实际调用 `codex_dispatch`，本机测试审批后，由真实 Codex App Server 使用独立登录的 ChatGPT 账号及 `gpt-6.2-sol` 执行合成工程任务。WebSocket 请求超时后，Codex 切换到 HTTP 并完成。Codex 读取审查副本中的 `inside.txt`，返回与原文一致的随机标记。Gemini 再实际调用 `codex_status`，在同一网页对话中展示了该标记。副本、临时关联、桥接进程、隧道和临时凭据均已清理。
+
+### 正式入口与 Windows 隔离复验（2026-12-05）
+
+正式调用链由 WPF 从 EXE 解包运行时，执行 `python.exe -I -B -u serve.py`，再经 OAuth、`/mcp` 和任务库处理请求。`serve.py` 的发布入口仍未配置已验证的隔离后端。本轮 EXE 的临时设置选择了下述已签名的真实 Codex 可执行文件。合成客户端走完 OAuth 注册和 PKCE，`codex_dispatch` 与 `codex_status` 均返回 `local_unavailable`，保留了阻塞原因。桌面快照没有待审批项，未创建审查副本。`-GeminiRuntime` 共通过 24 项检查，包含桥接停止及重启。
+
+Windows 版本为 `26H2 26300.9974`，测试的 Codex 为 `codex-cli 0.173.0-alpha.4.1`。可执行文件为 `C:\Users\Lenovo\AppData\Local\OpenAI\Codex\bin\45e749ac65b97f3a\codex.exe`，Authenticode 验证有效，签名者为 OpenAI OpCo, LLC，SHA-256 为 `6C6B97A54DB72D435DAD217F7A428ADD2B40318F4CB077409AD1945BD7923541`。
+
+| 检查 | 启动方式和结果 |
+|---|---|
+| 独立 Windows MXC | `codex.exe sandbox --include-managed-config --permission-profile spectra-probe -- <PowerShell>`。合成工程的副本文本可读，原工程文件、启动后在原工程新建的 `.env.local`、工程外文件和模拟的 Codex 私有目录文件均不可读。副本、原工程和私有目录拒绝写入，工具无法连接外网及回环正对照端点，无工具子进程残留。 |
+| 真实 App Server | `codex.exe app-server --listen stdio://`，使用私有临时目录、具名 MXC 权限、本机模拟模型和测试专用的启动器。两个获批轮次继续同一线程，分别读取各自的副本。实际工具不能读取原工程、工程外或模拟私有目录，不能写入或建立上述连接。工具子进程退出。运行中的取消收到 `interrupted`，审查副本全部清理。测试监督进程在子进程运行前建立 Windows Job，夹具结束后 Job 活动成员为零。 |
+| 真实账号和正式执行 | Spectra 的独立 Codex home 尚不存在，新建的隔离检查目录通过 `codex login status` 返回 `Not logged in`。仍需在发布入口验证启动约束、有效权限配置及独立登录，再用正式入口完成真实轮次。本轮未重复执行 Gemini 网页真实账号验收。 |
+
+在 Codex 会话的外层受管沙箱中，MXC 创建进程安全环境返回 `0x800706D9`，本轮 EXE 的回环启动测试也超时。以上 Windows 和打包端到端结果来自同一台机器的正常用户环境。默认外网地址 `1.1.1.1:443` 在宿主也超时，最终外网测试以宿主确实可达的 `www.microsoft.com:443` 为正对照。App Server 夹具将 `TEMP` 和 `TMP` 指向其私有目录，解决精简启动环境下 SQLite 迁移无法创建临时文件的问题。
+
+任务管理器现在先确认执行树退出并清理副本，再公布终态。首次清理失败时保持 `stopping` 并重试，成功后保存 Codex 已确认的原始结果。具名权限配置下创建或续接线程若被拒绝，返回 `local_unavailable`，此时尚未发送审查提示词。单文件变更建议仍以正式只读入口通过为前提。
+
+复验目录为 `.build/codex-release-acceptance/`，包含本轮 CPU 版 `Spectra.exe`、`gemini-runtime.zip` 和测试日志。构建与源代码测试使用 `C:\Users\Lenovo\AppData\Local\Programs\Python\Python313\python.exe`（3.13.5）。16 项 Codex 协议与持久化检查、5 项副本检查、Gemini Codex MCP 接入和 Gemini HTTP 工程审批回归均通过。ZIP 完整性检查通过，内置桥接与 Codex 模块内容和源码一致。
+
+- `Spectra.exe` SHA-256 `D402EB0162E68DD12BB650003A864E2032A8B6102AE5831BF09D7D1AB052511E`
+- `gemini-runtime.zip` SHA-256 `FBCDFD6EAF88FE208A0121EEC5A0B6F09625DBECA8A743FF580D068EEF4BA8AF`
+
+```powershell
+$env:PYTHONPATH = (Resolve-Path .build/lsm-python).Path
+$qa = '.build/codex-release-acceptance'
+$codex = (Get-Command codex.exe).Source
+python -B tests/check_codex_windows.py $codex --scratch $qa --review-copy --external-host www.microsoft.com
+python -B tests/check_codex_app_server.py $codex --scratch $qa --windows-job --external-host www.microsoft.com
+python -B tests/check_codex.py -v
+python -B tests/check_codex_snapshot.py -v
+python -B tests/check_codex_gemini.py
+python -B tests/check_gemini.py gemini/serve.py --projects --approvals
+python -B gemini/pack_runtime.py .build/lsm-python "$qa/gemini-runtime.zip"
+./build.ps1 -OutputPath "$qa/Spectra.exe" -GeminiRuntimePath "$qa/gemini-runtime.zip"
+$env:SPECTRA_VERIFY_CODEX_EXECUTABLE = $codex
+./tests/verify.ps1 -GeminiRuntime -ScratchDirectory $qa -AppPath "$qa/Spectra.exe"
+```
+
+### 正式 MXC 启动器接入（2026-12-05）
+
+发布入口现在创建 Windows MXC 启动器。当前版本接受上节记录的已签名二进制哈希。Spectra 为每轮生成独立审查副本，使用独立 Codex home 和受控配置，将 App Server 在恢复执行前加入 Windows Job。启动时固定配置和二进制，提交提示词前核对 MXC 就绪、实际配置和线程使用的具名权限配置。未确认退出时继续保留 `stopping` 和审查副本。私有 Codex 登录通过桌面「复制登录命令」入口配置。
+
+验收夹具使用签名 Codex App Server、MXC 和本机模拟模型。合成客户端经 OAuth 注册、PKCE 和 MCP 发起审查，从桌面状态读取审批并提交决定。两次批准的轮次使用原线程和各自的审查副本。原工程、工程外文件、私有配置目录、写入和工具端网络均已验证受限。运行中的取消返回 `interrupted`，进程树和审查副本都完成回收。Windows 桌面回归另验证了打包入口在缺少私有登录时保持 `local_unavailable`。
+
+只读链路复验使用官方 Codex 设备登录给独立 QA 配置授权。从发布包解包的生产 `serve.py` 启动后，回环合成 OAuth 客户端通过正式 MCP 接口派发任务，获批的真实 Codex 模型返回了审查副本中的随机标记。随后真实 Gemini 网页在任务模式经独立临时 HTTPS 连接授权并调用 `codex_dispatch`，由本机验收驱动批准合成工程审查。真实 Codex 返回了相同校验规则下的随机标记，Gemini 调用 `codex_status` 并在网页显示该标记。审查副本、临时连接、隧道和私有验收凭据已清理。证据位于 `.build/codex-mxc-20261205/` 的 `real-model-retry.log`、`real-gemini-retry-second.log`、`real-gemini-browser-proof.log` 和 `real-gemini-cleanup.log`。
+
+单文件修改从 `.build/codex-edit-20261205/final-cpu/Spectra-win-x64.zip` 复验。真实 Windows MXC 与 Codex App Server 使用模拟模型验证了结构化输出、独立应用审批和检查点。回环 OAuth 客户端使用同一发布包的生产桥接和真实 Codex 模型完成合成文件修改。WPF 夹具验证任务中心预览与应用审批，恢复夹具验证失败后的恢复与回滚。真实 Gemini 网页经临时 HTTPS 与 OAuth 发现了 `codex_propose_edit`。临时隧道超时及限流后结束了网页验收，网页实际派单到应用完成仍待联验。相关日志为 `final-bundled-mxc.log`、`edit-real-local.log`、`final-wpf-gemini.log`、`final-rollback.log` 和 `codex-gemini.log`。
 
 ## 6. 可直接交给代码 AI 的提示词
 

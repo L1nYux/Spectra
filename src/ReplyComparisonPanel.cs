@@ -121,7 +121,7 @@ public sealed partial class MainWindow {
         ChatRun run=null;bool closed=false;
         var state=Label("正在读取模型…",12,TextSecondaryHex());state.Margin=new Thickness(0,0,0,8);DockPanel.SetDock(state,Dock.Top);layout.Children.Add(state);
         var start=Btn(pair?"开始对比":"开始生成",()=>{},true);start.IsEnabled=false;start.Margin=new Thickness(8,0,0,0);DockPanel.SetDock(start,Dock.Right);top.Children.Add(start);
-        var cancel=GhostBtn("停止",()=>{if(run!=null&&runs.Find(workspace.Mode,chat.Id)==run)run.Cancellation.Cancel();});
+        var cancel=GhostBtn("停止",()=>{if(run!=null&&runs.Find(workspace.Mode,chat.Id)==run)run.RequestStop();});
         cancel.Visibility=Visibility.Collapsed;DockPanel.SetDock(cancel,Dock.Right);top.Children.Add(cancel);
         var choices=new Grid();top.Children.Add(choices);
         var results=new Grid();layout.Children.Add(results);
@@ -172,7 +172,7 @@ public sealed partial class MainWindow {
             await Task.WhenAll(pending);
             await Dispatcher.InvokeAsync(()=>{
                 previewTimer.Stop();
-                bool cancelled=current.Cancellation.IsCancellationRequested;
+                bool cancelled=current.StopRequested;
                 int succeeded=columns.Count(column=>column.Reply!=null);
                 string outcome=succeeded+" / "+columns.Count+" 份回复已保存。";
                 string reason=String.Join(" · ",columns.Where(column=>column.Error!=null).Select(column=>ContextManager.Excerpt(column.Error,90)));
@@ -238,7 +238,7 @@ public sealed partial class MainWindow {
                 column.Reply=response;column.Output.Text=ReplyText(response);column.Stats.Text=ReplyStats(response);
             });
         } catch(Exception error) {
-            string message=error is OperationCanceledException?"生成已停止。":Diagnostics.SafeText(error.Message);
+            string message=error is OperationCanceledException&&run.Cancellation.IsCancellationRequested?run.CancellationMessage:Diagnostics.SafeText(error.Message);
             Dispatcher.Invoke(new Action(()=>{
                 column.Error=message;
                 if(String.IsNullOrEmpty(column.LiveText))column.Output.Text=message;

@@ -37,6 +37,7 @@ public sealed class GeminiRuntime : IDisposable {
     static readonly string SettingsPath=Path.Combine(Root,"settings.json");
     static readonly string ProjectsPath=Path.Combine(Root,"projects.json");
     static readonly string CodexDirectory=Path.Combine(Root,"codex");
+    static readonly string FileCheckpoints=Path.Combine(Root,"file-checkpoints");
     readonly string instance=Guid.NewGuid().ToString("N");
     Process lsm,tunnel;
     SafeFileHandle lsmTree;
@@ -97,6 +98,9 @@ public sealed class GeminiRuntime : IDisposable {
         public string reason {get;set;}
         public string result {get;set;}
         public string approval_id {get;set;}
+        public string change_path {get;set;}
+        public string change_status {get;set;}
+        public string change_reason {get;set;}
     }
     internal sealed class CodexSnapshot {
         public string instance {get;set;}
@@ -107,6 +111,15 @@ public sealed class GeminiRuntime : IDisposable {
     static string CodexSettingsPath {get{return Path.Combine(CodexDirectory,"settings.json");}}
     internal static CodexSettings LoadCodexSettings() {
         return ReadLocalJson<CodexSettings>(CodexSettingsPath) ?? new CodexSettings();
+    }
+    internal static string CodexLoginCommand() {
+        var settings=LoadCodexSettings();
+        if(!settings.Enabled||String.IsNullOrWhiteSpace(settings.Executable))
+            throw new InvalidOperationException("请先保存启用后的 Codex 设置。");
+        string executable="'"+settings.Executable.Replace("'","''")+"'";
+        string home="'"+Path.Combine(CodexDirectory,"home").Replace("'","''")+"'";
+        return "& { $priorSpectraCodexHome = $env:CODEX_HOME; try { $env:CODEX_HOME = "+home+
+            "; & "+executable+" -c 'cli_auth_credentials_store=file' login } finally { $env:CODEX_HOME = $priorSpectraCodexHome } }";
     }
     internal static void SaveCodexSettings(bool enabled,string executable) {
         var previous=LoadCodexSettings();
@@ -363,12 +376,40 @@ public sealed class GeminiRuntime : IDisposable {
         decisions.Add(new Dictionary<string,object>{{"id",id},{"approved",decision.Approved},{"reason",Diagnostics.SafeText(decision.Reason)}});
         Store.WriteFile(path,Store.Json().Serialize(decisions));
     }
-    public string LatestCheckpoint() {
-        if(liveState==null)return null;
-        string directory=Path.Combine(liveState,"checkpoints");
-        if(!Directory.Exists(directory))return null;
-        return Directory.EnumerateDirectories(directory).Where(p=>File.Exists(Path.Combine(p,"manifest.json")))
-            .OrderByDescending(p=>File.GetLastWriteTimeUtc(Path.Combine(p,"manifest.json"))).FirstOrDefault();
+    internal sealed class FileChange {
+        public string Directory,Id,ProjectId,Status,Path;
+        public DateTime Created;
+    }
+    static IEnumerable<string> CheckpointDirectories(string root) {
+        Store.CheckStoragePath(root);
+        if(!Directory.Exists(root))return Enumerable.Empty<string>();
+        Guid parsed;
+        return Directory.GetDirectories(root).Where(p=>Guid.TryParseExact(Path.GetFileName(p),"N",out parsed));
+    }
+    internal static List<FileChange> FileChangeHistory() {
+        var legacy=CheckpointDirectories(Path.Combine(Root,"state")).SelectMany(p=>CheckpointDirectories(Path.Combine(p,"checkpoints")));
+        var changes=new List<FileChange>();
+        foreach(string directory in CheckpointDirectories(FileCheckpoints).Concat(legacy)) {
+            bool committed=File.Exists(Path.Combine(directory,"manifest.json"));
+            string record=committed?"manifest.json":"operation.json";
+            if(!File.Exists(Path.Combine(directory,record)))continue;
+            var item=new FileChange{Directory=directory,Id=Path.GetFileName(directory),Status="unreadable",Created=System.IO.Directory.GetLastWriteTimeUtc(directory)};
+            changes.Add(item);
+            try {
+                var manifest=CheckpointManager.ReadRecord(directory,record);
+                item.ProjectId=WorkspaceToolProvider.Arg(manifest,"project_id");
+                string created=WorkspaceToolProvider.Arg(manifest,"created_at");
+                DateTime date;
+                if(DateTime.TryParse(created,System.Globalization.CultureInfo.InvariantCulture,System.Globalization.DateTimeStyles.AdjustToUniversal,out date))item.Created=date;
+                var files=Store.Json().Deserialize<List<CheckpointFile>>(Store.Json().Serialize(manifest["files"]));
+                item.Path=String.Join(" → ",files.Select(f=>f.Path));
+                item.Status=committed?"ok":File.Exists(Path.Combine(directory,"outcome.json"))
+                    ?WorkspaceToolProvider.Arg(CheckpointManager.ReadRecord(directory,"outcome.json"),"status")
+                    :"recovery_pending";
+            } catch(IOException){}catch(UnauthorizedAccessException){}catch(InvalidDataException){}
+            catch(ArgumentException){}catch(InvalidOperationException){}catch(KeyNotFoundException){}
+        }
+        return changes.OrderByDescending(c=>c.Created).ToList();
     }
     public static string Workstyle() {
         using(var stream=Assembly.GetExecutingAssembly().GetManifestResourceStream("GeminiWorkstyle.md"))
@@ -479,7 +520,10 @@ public sealed class GeminiRuntime : IDisposable {
         }
         info.EnvironmentVariables["L1NYUX_INSTANCE"]=instance;
         info.EnvironmentVariables["L1NYUX_REQUIRE_WRITE_APPROVAL"]="1";
+        info.EnvironmentVariables["SPECTRA_FILE_CHECKPOINTS"]=FileCheckpoints;
         info.EnvironmentVariables["SPECTRA_COMFY_SETTINGS"]=ComfyConfig.SettingsPath;
+        Store.CheckStoragePath(ComfyTaskStore.Submissions);
+        info.EnvironmentVariables["SPECTRA_COMFY_TASKS"]=ComfyTaskStore.Submissions;
         var tail=new DiagnosticTail();
         // Keep the port exclusive until Python is ready to take over the bind.
         ReleasePort();
@@ -491,7 +535,7 @@ public sealed class GeminiRuntime : IDisposable {
             for(int n=0;n<32;n++) {
                 cancel.ThrowIfCancellationRequested();
                 if(lsm.HasExited)throw new InvalidOperationException("LSM 未能启动。"+tail.Detail());
-                try {ready=await Probe(client,"http://127.0.0.1:"+port,cancel);}
+                try {ready=await Probe(client,"http://127.0.0.1:"+port,instance,cancel);}
                 catch(HttpRequestException){}
                 catch(TaskCanceledException){cancel.ThrowIfCancellationRequested();}
                 catch(ArgumentException){}
@@ -508,19 +552,22 @@ public sealed class GeminiRuntime : IDisposable {
             tunnel=Launch(tunnelInfo,"gemini.tunnel",new DiagnosticTail(),token);
         }
     }
-    async Task<bool> Probe(HttpClient client,string origin,CancellationToken cancel) {
-        using(var response=await client.GetAsync(origin+"/healthz",cancel)) {
+    internal static async Task<bool> Probe(HttpClient client,string origin,string expectedInstance,CancellationToken cancel) {
+        using(var response=await OnlineStreamDeadline.WaitAsync(client.GetAsync(origin+"/healthz",cancel),cancel,late=>late.Dispose()).ConfigureAwait(false)) {
             if(!response.IsSuccessStatusCode)return false;
-            var health=Store.Json().Deserialize<Dictionary<string,object>>(await response.Content.ReadAsStringAsync());
+            var health=Store.Json().Deserialize<Dictionary<string,object>>(await response.Content.ReadAsStringAsync().ConfigureAwait(false));
             object id;
-            return health!=null && health.TryGetValue("instance",out id) && Equals(id,instance);
+            return health!=null && health.TryGetValue("instance",out id) && Equals(id,expectedInstance);
         }
+    }
+    internal GeminiDiagnosticTarget DiagnosticTarget() {
+        return new GeminiDiagnosticTarget(LivePort,LiveOrigin,instance);
     }
     public async Task<bool> CheckPublic(string origin,CancellationToken cancel) {
         if(lsm==null || lsm.HasExited || (tunnel!=null && tunnel.HasExited))return false;
         using(var client=new HttpClient(new HttpClientHandler {AllowAutoRedirect=false,UseCookies=false})) {
             client.Timeout=TimeSpan.FromSeconds(8);
-            return await Probe(client,ValidateOrigin(origin),cancel);
+            return await Probe(client,ValidateOrigin(origin),instance,cancel);
         }
     }
     public bool Running {get{return lsm!=null && !lsm.HasExited && (tunnel==null || !tunnel.HasExited);}}

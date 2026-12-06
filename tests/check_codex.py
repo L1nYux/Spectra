@@ -61,6 +61,9 @@ def fake_server(mode, root, process):
             if named_profile:
                 assert "sandbox" not in params and params["permissions"] == PERMISSION_PROFILE
                 assert params["runtimeWorkspaceRoots"] == [params["cwd"]]
+                if mode == "profile-thread-rejected":
+                    send({"id": rid, "error": {"code": -32603, "message": "MXC fixture startup failed"}})
+                    continue
             else:
                 assert params["sandbox"] == "read-only"
             review_root = Path(params["cwd"])
@@ -93,10 +96,16 @@ def fake_server(mode, root, process):
                 process.stdout.write(b"x" * (MAX_FRAME + 1) + b"\n")
                 process.stdout.flush()
                 continue
-            if mode in ("early", "profile-ok"):
+            if mode in ("early", "profile-ok", "edit"):
                 send({"method": "turn/started", "params": {"threadId": THREAD_ID, "turn": turn}})
                 ended("failed", {**turn, "id": "turn-1" if turn["id"] == "turn-2" else "unrelated"})
-                item = {"type": "agentMessage", "id": "message", "phase": "final_answer", "text": "评审 " + turn["id"]}
+                if mode == "edit":
+                    assert params["outputSchema"]["required"] == ["old_text", "new_text", "summary"]
+                    assert (review_root / "main.py").is_file()
+                    answer = (root / "edit-answer.json").read_text(encoding="utf-8")
+                else:
+                    answer = "评审 " + turn["id"]
+                item = {"type": "agentMessage", "id": "message", "phase": "final_answer", "text": answer}
                 commentary = {"type": "agentMessage", "id": "progress", "phase": "commentary", "text": "progress"}
                 send({"method": "item/completed", "params": {"threadId": THREAD_ID, "turnId": turn["id"], "item": item}})
                 ended("completed", items=[item, commentary])
@@ -289,7 +298,7 @@ class CodexChecks(unittest.TestCase):
         self.assertTrue(all(not path.exists() for path in boundary.review_roots))
 
     def test_denied_or_mismatched_profile_prevents_turn_delivery(self):
-        for mode in ("profile-denied", "profile-mismatch"):
+        for mode in ("profile-denied", "profile-mismatch", "profile-thread-rejected"):
             with self.subTest(mode=mode), TemporaryDirectory() as temporary:
                 root = Path(temporary).resolve()
                 prepare(root)
@@ -450,6 +459,49 @@ class CodexChecks(unittest.TestCase):
         self.approve(manager, job)
         self.assertEqual(manager.run_approved(job, 1)["status"], "completed")
         self.assertEqual(self.wire()[-1]["id"], "approval")
+
+    def test_confirmed_turn_waits_for_cleanup_and_preserves_result_on_retry(self):
+        class SlowExit(FixtureIsolation):
+            def start(self, home):
+                proc = super().start(home)
+                wait = proc.wait
+
+                def checked_wait(timeout):
+                    if not can_reap.is_set():
+                        attempted.set()
+                        fail_first_wait.wait(timeout)
+                        raise subprocess.TimeoutExpired("Codex fixture tree", timeout)
+                    return wait(timeout)
+
+                proc.wait = checked_wait
+                return proc
+
+        attempted, fail_first_wait, can_reap = Event(), Event(), Event()
+        manager, isolation = fixture_manager(self.root, isolation=SlowExit)
+        try:
+            job = self.submit(manager)
+            self.approve(manager, job)
+            with ThreadPoolExecutor(max_workers=1) as workers:
+                running = workers.submit(manager.run_approved, job, 1)
+                try:
+                    self.assertTrue(attempted.wait(5))
+                    status = manager.local_status(job)
+                    self.assertEqual((status["status"], status["result"]), ("running", None))
+                    self.assertTrue(isolation.review_roots[0].exists())
+                finally:
+                    fail_first_wait.set()
+                self.assertEqual(running.result(timeout=8)["status"], "stopping")
+            self.assertTrue(manager.cleanup_pending)
+            self.assertEqual(manager.local_status(job)["reason"], "process_exit_unconfirmed")
+            can_reap.set()
+            manager.retry_cleanup()
+            status = manager.local_status(job)
+            self.assertEqual((status["status"], status["result"]), ("completed", "评审 turn-1"))
+            self.assertFalse(manager.cleanup_pending)
+            self.assertFalse(isolation.review_roots[0].exists())
+        finally:
+            can_reap.set()
+            manager.close()
 
     def test_process_and_protocol_failure_modes(self):
         for mode, state, reason in (

@@ -799,7 +799,7 @@ internal static partial class Verify {
             book.Find(book.Selected).Path=config.Project;
             runtime.SetProjects(book);
             Check(generation()!=moved&&generation()!=original,"returning to the prior project path starts a fresh generation");
-            string candidate=Path.Combine(config.Project,"codex.exe");
+            string candidate=Path.Combine(AppDomain.CurrentDomain.BaseDirectory,"codex.exe");
             File.WriteAllText(candidate,"fixture executable contents");
             var saveCodex=typeof(GeminiRuntime).GetMethod("SaveCodexSettings",BindingFlags.NonPublic|BindingFlags.Static);
             var settingsPath=(string)typeof(GeminiRuntime).GetProperty("CodexSettingsPath",BindingFlags.NonPublic|BindingFlags.Static).GetValue(null,null);
@@ -808,11 +808,28 @@ internal static partial class Verify {
             var pinned=readCodex();
             Check(Equals(pinned["Enabled"],true)&&Equals(pinned["Executable"],candidate)&&Convert.ToString(pinned["Sha256"]).Length==64,
                 "Codex settings save an explicit executable path and a local digest");
+            string snapshot=Path.Combine(Path.GetDirectoryName(settingsPath),"desktop.json");
+            CodexReleaseUnavailable(config,runtime,snapshot,"This Codex binary has not passed Spectra's Windows MXC acceptance.");
+            string projectCandidate=Path.Combine(config.Project,"codex.exe");
+            File.Copy(candidate,projectCandidate);
+            try {
+                saveCodex.Invoke(null,new object[]{true,projectCandidate});
+                CodexReleaseUnavailable(config,runtime,snapshot,"The pinned Codex executable or private Codex home is invalid.");
+            } finally {File.Delete(projectCandidate);}
+            string installedCodex=Environment.GetEnvironmentVariable("SPECTRA_VERIFY_CODEX_EXECUTABLE");
+            if(!String.IsNullOrWhiteSpace(installedCodex)) {
+                saveCodex.Invoke(null,new object[]{true,installedCodex});
+                Check(Equals(readCodex()["Executable"],Path.GetFullPath(installedCodex)),"release acceptance selects the supplied Codex executable");
+            } else saveCodex.Invoke(null,new object[]{true,candidate});
+            var login=(string)typeof(GeminiRuntime).GetMethod("CodexLoginCommand",BindingFlags.NonPublic|BindingFlags.Static).Invoke(null,null);
+            Check(login.Contains(Path.Combine(Path.GetDirectoryName(settingsPath),"home"))&&login.Contains("finally"),
+                "the copied login command selects Spectra's private home and restores the terminal environment");
+            if(!String.IsNullOrWhiteSpace(installedCodex))
+                CodexReleaseUnavailable(config,runtime,snapshot,"Sign in to Codex using Spectra's private Codex home.");
             File.Delete(candidate);
             saveCodex.Invoke(null,new object[]{false,candidate});
             var disabled=readCodex();
             Check(Equals(disabled["Enabled"],false)&&!Equals(disabled["Revision"],pinned["Revision"]),"Codex can be disabled even when its executable was removed");
-            string snapshot=Path.Combine(Path.GetDirectoryName(settingsPath),"desktop.json");
             Until(()=>File.Exists(snapshot)&&File.ReadAllText(snapshot).Contains("Codex execution is disabled"));
             string instance=(string)typeof(GeminiRuntime).GetField("instance",BindingFlags.NonPublic|BindingFlags.Instance).GetValue(runtime);
             string approvalId=Guid.NewGuid().ToString("N");
@@ -838,6 +855,29 @@ internal static partial class Verify {
             Check(Tree(approval).OfType<TextBox>().Any(t=>t.Text.Contains(prompt)&&t.IsReadOnly&&Double.IsPositiveInfinity(t.MaxHeight)),
                 "Codex approval exposes the complete second-round prompt in the scrollable, read-only form");
             approval.Close();center.Close();
+            string applyId=Guid.NewGuid().ToString("N");
+            File.WriteAllText(snapshot,Store.Json().Serialize(new {instance=instance,tasks=new[]{new {
+                job_id=Guid.NewGuid().ToString("N"),round=1,status="completed",title="apply fixture",project_id=book.Selected,
+                approval_id=applyId,change_path="fixture.txt",change_status="pending"
+            }},approvals=new[]{new {id=applyId,kind="codex_apply",summary="Codex · fixture.txt",
+                detail=new {project=book.Selected,root=config.Project,path="fixture.txt",title="apply fixture",
+                    diff="--- fixture.txt\n+++ fixture.txt\n@@ -1 +1 @@\n-old fixture\n+new fixture",escaped=false}
+            }}}));
+            typeof(MainWindow).GetMethod("OpenTaskCenter",BindingFlags.NonPublic|BindingFlags.Instance).Invoke(window,null);
+            Tick();
+            center=(Window)typeof(MainWindow).GetField("taskCenter",BindingFlags.NonPublic|BindingFlags.Instance).GetValue(window);
+            Check(Tree(center).OfType<TextBlock>().Any(t=>t.Text.StartsWith("改动待审批")),"task center shows the Codex diff approval separately");
+            Click(Tree(center).OfType<Button>().Single(b=>Equals(b.Content,"查看改动")));
+            approval=window.OwnedWindows.OfType<Window>().Single(w=>w.Title=="操作审批");
+            var diff=Tree(approval).OfType<RichTextBox>().Single();
+            string preview=new System.Windows.Documents.TextRange(diff.Document.ContentStart,diff.Document.ContentEnd).Text;
+            Check(preview.Contains("-old fixture")&&preview.Contains("+new fixture")&&diff.IsReadOnly,
+                "Codex apply approval renders immutable removed and added lines");
+            Click(Tree(approval).OfType<Button>().Single(b=>Equals(b.Content,"应用改动")));
+            var pending=(List<Dictionary<string,object>>)typeof(GeminiRuntime).GetMethod("UndecidedCommands",
+                BindingFlags.NonPublic|BindingFlags.Instance).Invoke(runtime,null);
+            Check(!pending.Any(item=>Equals(item["id"],applyId)),"desktop records the Codex apply decision once");
+            center.Close();
             var worker=(Process)typeof(GeminiRuntime).GetField("lsm",BindingFlags.NonPublic|BindingFlags.Instance).GetValue(runtime);
             worker.Kill();
             Until(()=>runtimeField.GetValue(window)==null);
@@ -850,6 +890,61 @@ internal static partial class Verify {
             Check(((GeminiRuntime)runtimeField.GetValue(window)).Running,"bridge restarts from the same page after worker exit");
             Click(button("停止共享"));
         } finally {window.Close();app.Shutdown();SynchronizationContext.SetSynchronizationContext(priorContext);}
+    }
+    static void CodexReleaseUnavailable(GeminiConfig config,GeminiRuntime runtime,string snapshot,string reason) {
+        const string redirect="https://gemini.google.com/example-callback";
+        string resource=config.Origin+"/mcp", verifier=new string('g',64);
+        string challenge;
+        using(var hash=System.Security.Cryptography.SHA256.Create())
+            challenge=Convert.ToBase64String(hash.ComputeHash(Encoding.ASCII.GetBytes(verifier))).TrimEnd('=').Replace('+','-').Replace('/','_');
+        using(var http=new HttpClient(new HttpClientHandler{UseProxy=false,AllowAutoRedirect=false})) {
+            http.BaseAddress=new Uri("http://127.0.0.1:"+runtime.LivePort);
+            http.Timeout=TimeSpan.FromSeconds(10);
+            Func<string,object,HttpResponseMessage> post=(path,body)=>http.PostAsync(path,
+                new StringContent(Store.Json().Serialize(body),Encoding.UTF8,"application/json")).GetAwaiter().GetResult();
+            Func<HttpResponseMessage,Dictionary<string,object>> result=response=>{
+                using(response) {
+                    response.EnsureSuccessStatusCode();
+                    return Store.Json().Deserialize<Dictionary<string,object>>(response.Content.ReadAsStringAsync().GetAwaiter().GetResult());
+                }
+            };
+            string client=Convert.ToString(result(post("/oauth/register",new {redirect_uris=new[]{redirect},client_name="Spectra acceptance"}))["client_id"]);
+            string code;
+            using(var response=http.PostAsync("/oauth/authorize",new FormUrlEncodedContent(new Dictionary<string,string> {
+                {"client_id",client},{"redirect_uri",redirect},{"code_challenge",challenge},{"code_challenge_method","S256"},
+                {"response_type","code"},{"state","fixture"},{"resource",resource},{"scope","shell:read shell:write"},{"pin",Store.Decrypt(config.ProtectedPin)}
+            })).GetAwaiter().GetResult()) {
+                Check(response.StatusCode==HttpStatusCode.Redirect&&response.Headers.Location!=null,"packaged bridge approves the synthetic OAuth client");
+                code=Uri.UnescapeDataString(response.Headers.Location.Query.TrimStart('?').Split('&').Single(item=>item.StartsWith("code=")).Substring(5));
+            }
+            var token=result(http.PostAsync("/oauth/token",new FormUrlEncodedContent(new Dictionary<string,string> {
+                {"client_id",client},{"redirect_uri",redirect},{"code_verifier",verifier},{"code",code},
+                {"grant_type","authorization_code"},{"resource",resource}
+            })).GetAwaiter().GetResult());
+            http.DefaultRequestHeaders.Authorization=new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer",Convert.ToString(token["access_token"]));
+            http.DefaultRequestHeaders.TryAddWithoutValidation("Accept","application/json, text/event-stream");
+            Func<string,object,Dictionary<string,object>> call=(name,arguments)=>{
+                var rpc=result(post("/mcp",new {jsonrpc="2.0",id=1,method="tools/call",@params=new {name=name,arguments=arguments}}));
+                var payload=(Dictionary<string,object>)rpc["result"];
+                object error;
+                Check(!payload.TryGetValue("isError",out error)||!Equals(error,true),"packaged MCP handles "+name);
+                return (Dictionary<string,object>)payload["structuredContent"];
+            };
+            var dispatch=call("codex_dispatch",new {request_id=Guid.NewGuid().ToString("N"),title="Synthetic review",prompt="Read the approved project."});
+            Check(Equals(dispatch["status"],"local_unavailable")&&Equals(dispatch["reason"],reason),
+                "signed MCP dispatch fails closed for the configured executable ("+dispatch["reason"]+")");
+            var status=call("codex_status",new {job_id=dispatch["job_id"]});
+            Check(Equals(status["status"],"local_unavailable")&&Equals(status["reason"],reason),"packaged bridge preserves the blocking reason in task history");
+        }
+        var read=typeof(GeminiRuntime).GetMethod("ReadCodexSnapshot",BindingFlags.NonPublic|BindingFlags.Static);
+        object desktop=null;
+        Until(()=>{
+            desktop=read.Invoke(null,null);
+            return desktop!=null&&Equals(desktop.GetType().GetProperty("unavailable").GetValue(desktop,null),reason);
+        });
+        var approvals=(System.Collections.IList)desktop.GetType().GetProperty("approvals").GetValue(desktop,null);
+        Check(approvals.Count==0&&
+            !Directory.Exists(Path.Combine(Path.GetDirectoryName(snapshot),"review")),"the blocked release schedules no approval and creates no review copy");
     }
     static void GeminiQuickWithTunnelChild(GeminiConfig config) {
         config.QuickTunnel=true;
@@ -1060,6 +1155,9 @@ internal static partial class Verify {
         var savedWorkspaces=new Dictionary<Space,string>();
         var w=new MainWindow(m=>spaces[m],state=>{spaces[state.Mode]=state;savedWorkspaces[state.Mode]=Store.Json().Serialize(state);},Space.Local,null,false,d=>savedDark=d);
         w.ShowInTaskbar=false;w.ShowActivated=false;w.Show();Tick();var grid=(Grid)w.Content;
+        // Programmatically raised events and reflection calls in this fixture run outside the WPF message loop.
+        var priorContext=SynchronizationContext.Current;
+        SynchronizationContext.SetSynchronizationContext(new DispatcherSynchronizationContext(w.Dispatcher));
         Func<Chat,Button> historyButton=chat=>Tree((StackPanel)grid.FindName("History")).OfType<Button>().First(b=>ReferenceEquals(b.Tag,chat) && b.ContextMenu!=null);
         Action<Chat,string> historyAction=(chat,action)=>{historyButton(chat).ContextMenu.Items.OfType<MenuItem>().First(i=>Equals(i.Header,action)).RaiseEvent(new RoutedEventArgs(MenuItem.ClickEvent));Tick();};
         Func<TextBox> nameEditor=()=>Tree(w).OfType<TextBox>().First(t=>System.Windows.Automation.AutomationProperties.GetName(t)=="对话名称");
@@ -1414,6 +1512,7 @@ internal static partial class Verify {
         Check(Tree(w).OfType<TextBox>().Any(t=>System.Windows.Automation.AutomationProperties.GetName(t)=="项目目录路径"),"API chat links to project manager");
         TestContextReview(w,onlineWorkspace,sourceChat,dir);
         w.Width=w.MinWidth;w.Height=w.MinHeight;Tick();Snapshot(w,Path.Combine(dir,"compact.png"));WorkspaceUI(dir);DiskUI(dir);w.Close();app.Shutdown();
+        SynchronizationContext.SetSynchronizationContext(priorContext);
     }
     [STAThread] public static int Main(string[] args) {
         try {
@@ -1437,8 +1536,23 @@ internal static partial class Verify {
                 Path.Combine(Path.GetDirectoryName(Assembly.GetExecutingAssembly().Location),"isolated-store"));
             if(args[0]=="workspace-ui") {var app=new Application();WorkspaceUI(args[1]);app.Shutdown();return 0;}
             if(args[0]=="comfy") {ComfyChecks(args[1]);return 0;}
+            if(args[0]=="comfy-tasks") {ComfyTaskChecks(args[1],args[2],args[3],Boolean.Parse(args[4]));return 0;}
+            if(args[0]=="connection-diagnostics") {ConnectionDiagnosticChecks(args[1],args[2],args[3]);return 0;}
+            if(args[0]=="comfy-diagnostics-live") {LiveComfyDiagnosticChecks(args[1]);return 0;}
+            if(args[0]=="comfy-task-reopen") {ComfyTaskReopen(args[1],args[2],args[3],args[4],args[5]);return 0;}
             if(args[0]=="features-ui") {var app=new Application();FeaturesUI(args[1]);app.Shutdown();return 0;}
-            if(args[0]=="gemini-unpack") {GeminiLongUnpack(args[1]);return 0;}
+            if(args[0]=="gemini-unpack") {
+                if(args.Length>2)CheckPackagedAssembly(args[2]);
+                GeminiLongUnpack(args[1]);return 0;
+            }
+            if(args[0]=="release-inference") {ReleaseInference(args[1],args[2],args[3],args[4],Boolean.Parse(args[5]));return 0;}
+            if(args[0]=="ollama-isolation") {OllamaIsolation(args[1],args[2],args[3]);return 0;}
+            if(args[0]=="gemini-file-recovery") {GeminiFileRecovery(args[1],args[2]);return 0;}
+            if(args[0]=="streaming") {
+                StreamingCases();
+                var app=new Application{ShutdownMode=ShutdownMode.OnExplicitShutdown};
+                StreamingRetryUi(args[1],false);StreamingRetryUi(args[1],true);app.Shutdown();return 0;
+            }
             if(args[0]=="eval") {Eval(args[1],args[2],args[3],args[4],args[5]);return 0;}
             if(args[0]=="gemini") {
                 var cfg=new GeminiConfig {

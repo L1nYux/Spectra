@@ -200,6 +200,9 @@ public static class Diagnostics {
 internal sealed class DiagnosticTail {
     const int Capacity = 32;
     readonly Queue<string> lines = new Queue<string>(Capacity);
+    readonly Action<string> onLine;
+
+    internal DiagnosticTail(Action<string> onLine=null) {this.onLine=onLine;}
 
     public void Record(string category,string line,params string[] knownSecrets) {
         if(String.IsNullOrWhiteSpace(line)) return;
@@ -211,6 +214,7 @@ internal sealed class DiagnosticTail {
             }
             // Drain child stderr immediately, even during verbose model startup.
             Diagnostics.QueueStderr(category,safe);
+            if(onLine!=null)onLine(safe);
         } catch(Exception) {
             // Keep the child process's stderr reader alive if logging fails.
         }

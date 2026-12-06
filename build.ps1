@@ -1,7 +1,8 @@
 param([string]$LlamaSource = (Join-Path $PSScriptRoot '.build/llama-sparse'), [int]$Jobs = 6,
       [string]$OutputPath = (Join-Path $PSScriptRoot 'Spectra.exe'),
       [ValidateSet('cpu','vulkan','cuda')][string]$Backend = 'cpu',
-      [string]$CloudflaredPath = (Join-Path $PSScriptRoot '.build/cloudflared.exe'))
+      [string]$CloudflaredPath = (Join-Path $PSScriptRoot '.build/cloudflared.exe'),
+      [string]$GeminiRuntimePath = (Join-Path $PSScriptRoot '.build/gemini-runtime.zip'))
 $ErrorActionPreference = 'Stop'
 $commit = '171527522610996f5f0acf12334e185156ca8f44'
 if (!(Test-Path -LiteralPath (Join-Path $LlamaSource 'include/llama.h'))) {
@@ -22,7 +23,7 @@ $worker = Join-Path $nativeBuild 'l1nyux-local.exe'
 $license = Join-Path $LlamaSource 'LICENSE'
 $jsonLicense = Join-Path $LlamaSource 'licenses/LICENSE-jsonhpp'
 $httpLicense = Join-Path $LlamaSource 'vendor/cpp-httplib/LICENSE'
-$gemini = Join-Path $PSScriptRoot '.build/gemini-runtime.zip'
+$gemini = [IO.Path]::GetFullPath($GeminiRuntimePath)
 $style = Join-Path $PSScriptRoot 'gemini/workstyle.md'
 $comfyTools = Join-Path $PSScriptRoot 'gemini/comfy_tools.json'
 if (!(Test-Path -LiteralPath $gemini)) { throw 'Build the Gemini runtime ZIP as described in README.md.' }

@@ -9,7 +9,7 @@ from unittest.mock import patch
 from urllib.error import HTTPError, URLError
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "gemini"))
-from comfy_bridge import Client, NoRedirect, endpoint, save_new_file
+from comfy_bridge import Client, NoRedirect, directory_identity, endpoint, save_new_file, worker
 from comfy_fixture import FakeComfy
 
 
@@ -101,6 +101,54 @@ class ComfyTests(unittest.TestCase):
                 save_new_file(target, b"must not replace")
             self.assertEqual(target.read_bytes(), b"complete bytes")
             self.assertEqual(list(Path(root).iterdir()), [target])
+
+    def test_worker_rechecks_project_after_receiving_output(self):
+        with tempfile.TemporaryDirectory() as root:
+            project = Path(root) / "project"
+            project.mkdir()
+            original = Path(root) / "original-project"
+            target = project / "output.png"
+            body = {"url": self.client.url, "tool": "comfyui_control",
+                    "arguments": {"action": "download", "filename": "result.png", "destination": target.name},
+                    "project_root": str(project), "project_identity": directory_identity(project), "save_path": str(target)}
+
+            def receive_output(*_):
+                project.rename(original)
+                project.mkdir()
+                return b"output bytes"
+
+            with io.TextIOWrapper(io.BytesIO(json.dumps(body).encode())) as stdin, io.TextIOWrapper(io.BytesIO()) as stdout:
+                with patch.object(Client, "output_bytes", side_effect=receive_output) as fetch:
+                    with patch.object(sys, "stdin", stdin), patch.object(sys, "stdout", stdout):
+                        worker()
+                    fetch.assert_called_once()
+                stdout.seek(0)
+                self.assertIn("项目目录已变更", json.load(stdout)["error"])
+            self.assertFalse(target.exists())
+            self.assertFalse((original / target.name).exists())
+
+    def test_tracked_timeout_requires_a_unique_server_marker(self):
+        with tempfile.TemporaryDirectory() as root, FakeComfy() as server:
+            track = {"directory": root, "Source": "Local", "ProjectId": "fixture"}
+            self.graph["1"]["inputs"]["text"] = "fixture-timeout"
+            result = self.client.execute("comfyui_control", {"action": "run", "workflow": self.graph}, track=track)
+            marker = result["submission_id"]
+            self.assertEqual(result["status"], "confirmation")
+            self.assertEqual(len(server.prompts), 1)
+            self.assertEqual(json.loads((Path(root) / (marker + ".json")).read_text(encoding="utf-8"))["State"], "confirmation")
+            self.assertEqual(self.client.task_snapshot([], [marker])["Matches"], {marker: "job-1"})
+            server.rows["job-1"][3] = {}
+            self.assertEqual(self.client.task_snapshot([], [marker], True)["Matches"], {})
+            self.assertEqual(self.client.task_snapshot([], [marker], True)["Queue"][0]["PromptId"], "job-1")
+            server.rows["job-1"][3]["spectra_submission_id"] = marker
+            server.rows["job-2"] = [2, "job-2", self.graph, {"spectra_submission_id": marker}, []]
+            server.pending.append("job-2")
+            self.assertEqual(self.client.task_snapshot([], [marker])["Matches"], {})
+            server.pending.remove("job-2")
+            server.finish("job-1", failed=True)
+            snapshot = self.client.task_snapshot([], [marker])
+            self.assertEqual(snapshot["Matches"], {marker: "job-1"})
+            self.assertIn("fixture node failed", snapshot["Jobs"]["job-1"]["Detail"])
 
 
 if __name__ == "__main__":

@@ -12,10 +12,13 @@ public sealed class ChatRun {
     public readonly List<ToolStep> Steps=new List<ToolStep>();
     public CancellationTokenSource Cancellation {get;internal set;}
     public bool Queued {get;internal set;}
+    internal bool StopRequested {get;private set;}
     internal bool Comparison,UsesLocal;
     internal string State,Outcome,Approval;
     internal DateTimeOffset Started=DateTimeOffset.Now,Finished;
     internal System.Windows.Window ApprovalWindow;
+    internal void RequestStop(){StopRequested=true;Cancellation.Cancel();}
+    internal string CancellationMessage {get{return StopRequested?"已手动停止生成。":"已达到单轮生成总时限。";}}
 }
 public sealed class RunCoordinator {
     readonly Dictionary<string,ChatRun> runs=new Dictionary<string,ChatRun>(StringComparer.Ordinal);
@@ -39,7 +42,7 @@ public sealed class RunCoordinator {
         run.Answer=null;run.Reasoning=null;run.Attachments=null;run.Draft=null;run.Steps.Clear();
         recent.Insert(0,run);if(recent.Count>50)recent.RemoveAt(recent.Count-1);
     }
-    public void StopAll(){foreach(var run in runs.Values.ToArray())run.Cancellation.Cancel();}
+    public void StopAll(){foreach(var run in runs.Values.ToArray())run.RequestStop();}
     public async Task<T> RunAsync<T>(ChatRun run,Func<Task<T>> execute,Action entered) {
         return await RunModeAsync(run.Workspace.Mode,run,execute,entered);
     }

@@ -14,6 +14,10 @@ public sealed class ApprovalRequest {
     public static ApprovalRequest Create(ToolCallRequest call,ToolContext ctx,ToolSpec spec) {
         if(spec.Source=="builtin"&&call.Name=="comfyui_control")ComfyToolProvider.PrepareApproval(call,ctx);
         var request=new ApprovalRequest {Id=Guid.NewGuid().ToString("N"),Tool=call.Name,Summary=call.Name,Detail=call.ArgumentsJson,Diff=""};
+        if(spec.Source=="builtin"&&call.Name=="comfyui_control"&&WorkspaceToolProvider.Arg(WorkspaceToolProvider.Arguments(call),"action")=="interrupt") {
+            request.Summary="ComfyUI · 全局中断";
+            request.Detail="停止当前连接上正在执行的任务，包括其他客户端提交的任务。";
+        }
         if(spec.Source=="builtin"&&call.Name=="command_run") {
             var args=WorkspaceToolProvider.Arguments(call);
             args["executable"]=Commands.ResolveExecutable(WorkspaceToolProvider.Arg(args,"executable"));

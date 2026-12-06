@@ -64,16 +64,31 @@ public sealed partial class MainWindow {
         string diff=fields==null?"":WorkspaceToolProvider.Arg(fields,"diff");
         var display=fields==null?new Dictionary<string,object>():new Dictionary<string,object>(fields);
         display.Remove("diff");
-        var request=new ApprovalRequest{Id=id,Summary=Convert.ToString(item["summary"]),Detail=Store.Json().Serialize(display),Diff=diff};
-        if(Convert.ToString(item["kind"])=="codex_turn") {
+        var request=new ApprovalRequest{Id=id,Tool=Convert.ToString(item["kind"]),Summary=Convert.ToString(item["summary"]),Detail=Store.Json().Serialize(display),Diff=diff};
+        if(request.Tool=="codex_turn") {
             Func<string,string> value=key=>WorkspaceToolProvider.Arg(display,key);
             var project=GeminiProjects.Find(value("project"));
-            request.Tool="codex_turn";
-            request.Detail="Codex 只读审查 · 第 "+value("round")+" 轮\n工程  "+
+            string changePath=value("change_path");
+            bool editing=!String.IsNullOrEmpty(changePath);
+            request.Detail=(editing?"Codex 拟定单文件改动":"Codex 只读审查")+" · 第 "+value("round")+" 轮\n工程  "+
                 (project==null?value("project"):project.Name)+"\n目录  "+value("root")+"\n代次  "+value("generation")+
                 "\nOAuth 主体  "+value("subject")+"\n签发方  "+value("issuer")+"\n客户端  "+value("client_id")+
                 "\n\n批准后，Spectra 会生成本轮独立的工程文本副本。任务内容及审查所需的副本内容会发送给 Codex。工具仅可读取副本中的工程文件，禁止写入、联网或提升权限。"+
+                (editing?"\n\n目标文件  "+changePath+"\n生成差异后，Spectra 会再请求一次应用审批。":"")+
                 "\n\n"+value("title")+"\n\n"+value("prompt");
+        } else if(request.Tool=="codex_apply") {
+            Func<string,string> value=key=>WorkspaceToolProvider.Arg(display,key);
+            var project=GeminiProjects.Find(value("project"));
+            request.Detail="工程  "+(project==null?value("project"):project.Name)+"\n目录  "+value("root")+
+                "\n文件  "+value("path")+"\n任务  "+value("title")+
+                "\n批准后将重新核对文件版本，应用成功后可在「最近改动」回滚。"+
+                (String.Equals(value("escaped"),"true",StringComparison.OrdinalIgnoreCase)?"\n差异中的控制字符和反斜杠用转义形式显示。":"");
+        } else if(request.Tool=="comfyui_control") {
+            var args=display.ContainsKey("arguments")?display["arguments"] as Dictionary<string,object>:null;
+            if(args!=null&&WorkspaceToolProvider.Arg(args,"action")=="interrupt") {
+                request.Summary="ComfyUI · 全局中断";
+                request.Detail="作用范围  "+WorkspaceToolProvider.Arg(display,"url")+" 上当前执行的任务，包括其他客户端提交的任务。";
+            }
         }
         var window=OpenApproval(request,
             decision=>{try{runtime.DecideCommand(id,decision);}catch(Exception error){Notice(error.Message);}},CancellationToken.None);
@@ -81,26 +96,96 @@ public sealed partial class MainWindow {
     }
     void ShowGeminiCheckpoint() {
         try {
-            string directory=gemini==null?null:gemini.LatestCheckpoint();
-            if(directory==null){Notice("暂无 Gemini 文件改动。");return;}
-            var manifest=Store.Json().Deserialize<Dictionary<string,object>>(File.ReadAllText(System.IO.Path.Combine(directory,"manifest.json")));
-            var project=GeminiProjects.Find(Convert.ToString(manifest["project_id"]));
-            if(project==null){Notice("此改动关联的项目已移除。");return;}
-            var manager=new CheckpointManager(project,directory);manager.Load();
+            var changes=GeminiRuntime.FileChangeHistory();
+            if(changes.Count==0){Notice("暂无 Gemini 文件改动。");return;}
             var window=new Window{Title="Gemini 最近改动",Owner=this,Width=740,Height=520,MinWidth=460,MinHeight=320,WindowStartupLocation=WindowStartupLocation.CenterOwner};
             UiChrome.ApplyWindowTheme(window,darkMode,AccentHex());
             var panel=new DockPanel{Margin=new Thickness(18)};
-            var top=Label("工程「"+project.Name+"」最近一次文件变更",15.5,TextHeadingHex());top.FontWeight=FontWeights.SemiBold;top.Margin=new Thickness(0,0,0,10);
-            DockPanel.SetDock(top,Dock.Top);panel.Children.Add(top);
-            var footer=new StackPanel{Orientation=Orientation.Horizontal,HorizontalAlignment=HorizontalAlignment.Right,Margin=new Thickness(0,12,0,0)};
+            var picker=new ComboBox{Margin=new Thickness(0,0,0,10)};
+            System.Windows.Automation.AutomationProperties.SetName(picker,"Gemini 文件改动");
+            var status=new Dictionary<string,string>{
+                {"ok","检查点"},{"interrupted","中断"},{"conflict","恢复冲突"},
+                {"recovery_pending","待恢复"},{"unreadable","记录无法读取"}
+            };
+            foreach(var change in changes) {
+                var project=GeminiProjects.Find(change.ProjectId);
+                string stage; if(!status.TryGetValue(change.Status,out stage))stage=status["unreadable"];
+                picker.Items.Add(change.Created.ToLocalTime().ToString("MM-dd HH:mm:ss")+" · "+stage+" · "+
+                    (project==null?"工程不可用":project.Name)+" · "+(change.Path??change.Id));
+            }
+            DockPanel.SetDock(picker,Dock.Top);panel.Children.Add(picker);
+            var footer=new WrapPanel{HorizontalAlignment=HorizontalAlignment.Right,Margin=new Thickness(0,12,0,0)};
             var close=Btn("关闭",()=>window.Close());close.Margin=new Thickness(0,0,8,0);
-            var restore=Btn("回滚此操作",async()=>{
+            CheckpointManager manager=null;
+            CheckpointManager.GeminiRecovery recovery=null;
+            var detail=new ContentControl{HorizontalContentAlignment=HorizontalAlignment.Stretch,VerticalContentAlignment=VerticalAlignment.Stretch};
+            ContentControl comparison=null;
+            var view=Btn("查看差异",()=>{
+                if(recovery==null)return;
+                try {comparison.Content=DiffContent(recovery.GetDiff());}
+                catch(Exception error) {
+                    var notice=Label("无法比较当前文件。"+error.Message,13,TextSecondaryHex());
+                    notice.TextWrapping=TextWrapping.Wrap;comparison.Content=notice;
+                }
+            });view.Margin=new Thickness(0,0,8,0);
+            var export=Btn("导出备份…",()=>{
+                var selected=recovery;
+                if(selected==null||!selected.HasBackup)return;
+                try {
+                    var dialog=new Microsoft.Win32.SaveFileDialog{Title="导出变更前备份",FileName=selected.BackupName,
+                        Filter="所有文件 (*.*)|*.*",AddExtension=false,OverwritePrompt=false};
+                    if(dialog.ShowDialog(window)!=true)return;
+                    selected.Export(dialog.FileName);
+                    MessageBox.Show(window,"已导出变更前的文件。",window.Title);
+                }catch(Exception error){MessageBox.Show(window,error.Message,window.Title);}
+            });export.Margin=new Thickness(0,0,8,0);
+            Button restore=null;
+            restore=Btn("回滚此操作",async()=>{
+                var selected=manager;
+                if(selected==null)return;
                 if(MessageBox.Show(window,"恢复这些文件？",Title,MessageBoxButton.YesNo)!=MessageBoxResult.Yes)return;
-                try{await manager.RestoreAsync(false,CancellationToken.None);window.Close();Notice("已回滚 Gemini 文件改动。");}catch(Exception error){Notice(error.Message);}
+                picker.IsEnabled=false;restore.IsEnabled=false;
+                try{await selected.RestoreAsync(false,CancellationToken.None);window.Close();Notice("已回滚 Gemini 文件改动。");}
+                catch(Exception error){MessageBox.Show(window,error.Message,Title);picker.IsEnabled=true;restore.IsEnabled=true;}
             },true);
-            footer.Children.Add(close);footer.Children.Add(restore);
+            footer.Children.Add(view);footer.Children.Add(export);footer.Children.Add(close);footer.Children.Add(restore);
             DockPanel.SetDock(footer,Dock.Bottom);panel.Children.Add(footer);
-            panel.Children.Add(DiffContent(manager.GetTurnDiff()));
+            panel.Children.Add(detail);
+            picker.SelectionChanged+=(s,e)=>{
+                if(picker.SelectedIndex<0)return;
+                var change=changes[picker.SelectedIndex];
+                manager=null;recovery=null;comparison=null;restore.IsEnabled=false;
+                view.Visibility=export.Visibility=Visibility.Collapsed;
+                string message;
+                try {
+                    switch(change.Status) {
+                        case "ok":
+                            var checkpoint=CheckpointManager.OpenGemini(change.Directory,id=>GeminiRuntime.LoadProjects().Find(id));
+                            detail.Content=DiffContent(checkpoint.GetTurnDiff());
+                            manager=checkpoint;restore.IsEnabled=true;return;
+                        case "conflict":message="工程、文件或备份与记录不一致。已保留备份和恢复记录，自动回滚已停用。";break;
+                        case "interrupted":message="文件与变更前状态一致。桥接保留了记录，未重放审批。";break;
+                        case "recovery_pending":message="备份已保留，检查点尚未发布。桥接重启或再次轮询时会核对文件状态。";break;
+                        default:message="无法读取恢复记录。";break;
+                    }
+                }catch(Exception error){message=error.Message;}
+                if(change.Status=="conflict") {
+                    try {
+                        recovery=CheckpointManager.OpenGeminiRecovery(change.Directory,id=>GeminiRuntime.LoadProjects().Find(id));
+                        if(!recovery.HasBackup)message+="\n变更前没有文件可供导出。";
+                    }catch(Exception error){message+="\n"+error.Message;}
+                }
+                var notice=Label(message+"\n审批 ID  "+change.Id,13,TextSecondaryHex());notice.TextWrapping=TextWrapping.Wrap;
+                if(recovery==null){detail.Content=notice;return;}
+                var review=new DockPanel();
+                notice.Margin=new Thickness(0,0,0,10);
+                DockPanel.SetDock(notice,Dock.Top);review.Children.Add(notice);
+                comparison=new ContentControl{HorizontalContentAlignment=HorizontalAlignment.Stretch,VerticalContentAlignment=VerticalAlignment.Stretch};
+                review.Children.Add(comparison);
+                detail.Content=review;view.Visibility=export.Visibility=Visibility.Visible;
+                export.IsEnabled=recovery.HasBackup;
+            };
+            picker.SelectedIndex=0;
             window.Content=panel;window.Show();
         }catch(Exception error){Notice(error.Message);}
     }
@@ -146,7 +231,7 @@ public sealed partial class MainWindow {
         var buttons=new WrapPanel();footer.Children.Add(buttons);
         bool answered=false;
         Action<bool,bool> answer=(ok,session)=>{answered=true;try{decide(new ApprovalDecision{Approved=ok,AllowSession=session,Reason=reason.Text});}finally{dialog.Close();}};
-        var allowOnce=Btn("允许一次",()=>answer(true,false),true);allowOnce.Margin=new Thickness(0,0,8,0);
+        var allowOnce=Btn(request.Tool=="codex_apply"?"应用改动":"允许一次",()=>answer(true,false),true);allowOnce.Margin=new Thickness(0,0,8,0);
         buttons.Children.Add(allowOnce);
         if(request.WorkspaceEdit) {
             var allowSession=Btn("本会话允许此类编辑",()=>answer(true,true));allowSession.Margin=new Thickness(0,0,8,0);
@@ -157,6 +242,11 @@ public sealed partial class MainWindow {
         DockPanel.SetDock(footer,Dock.Bottom);panel.Children.Add(footer);
 
         var details=new StackPanel();
+        if(request.Tool=="command_run") {
+            var warning=Label("命令和子进程继承 Spectra 的 Windows 用户权限。工程目录仅用作起始工作目录，进程可访问该账户有权访问的工程外文件、网络和系统资源。命令产生的改动没有文件检查点，无法通过 Spectra 回滚。",13,WarnHex());
+            warning.TextWrapping=TextWrapping.Wrap;warning.Margin=new Thickness(0,0,0,10);
+            details.Children.Add(warning);
+        }
         if(!String.IsNullOrWhiteSpace(request.Detail)) {
             var detailBox=new Border {
                 Background=Ink(T("#F8F9F7","#202326")),BorderBrush=Ink(T("#E2E6E1","#2C3034")),

@@ -106,10 +106,12 @@ def verify(serve, root, dynamic=False, approvals=False):
         tools = rpc("tools/list").json()["result"]["tools"]
         names = {"file_list", "file_read", "file_read_media", "file_edit", "file_write", "file_glob", "file_search",
                  "file_delete", "file_move", "git_status", "git_diff", "command_run", "command_poll", "comfyui_query", "comfyui_control",
-                 "codex_dispatch", "codex_status", "codex_followup", "codex_cancel"}
+                 "codex_dispatch", "codex_propose_edit", "codex_status", "codex_followup", "codex_cancel"}
         if dynamic:
             names |= {"project_list", "project_select"}
         assert {tool["name"] for tool in tools} == names
+        edit = next(tool for tool in tools if tool["name"] == "codex_propose_edit")
+        assert set(edit["inputSchema"]["required"]) == {"request_id", "title", "prompt", "path", "project_rev"}, edit
         print("PASS native OAuth discovery, DCR, PIN, S256 PKCE and MCP tool listing")
 
         def tool(name, **arguments):

@@ -369,6 +369,25 @@ public static partial class Store {
         Validate(w,mode);w.SelectVisibleChat();
         return w;
     }
+    internal static Workspace ReadConnectionSettings(Space mode) {
+        lock(StorageGate) {
+            string directory=DirectoryFor(mode);
+            foreach(string file in new[]{"meta.json","meta.json.bak","workspace.json"}) {
+                string path=Path.Combine(directory,file);
+                CheckStoragePath(path);
+                if(!File.Exists(FileIoPath(path)))continue;
+                WorkspaceMeta meta;
+                using(var stream=new FileStream(FileIoPath(path),FileMode.Open,FileAccess.Read,FileShare.Read|FileShare.Delete)) {
+                    CheckStorageHandle(stream);
+                    using(var reader=new StreamReader(stream,Encoding.UTF8))meta=Json().Deserialize<WorkspaceMeta>(reader.ReadToEnd());
+                }
+                if(meta==null||meta.Mode!=mode||meta.Profile==null||(file!="workspace.json"&&meta.SchemaVersion!=2))
+                    throw new InvalidDataException("工作区连接设置无效。");
+                return new Workspace {Mode=mode,Profile=meta.Profile,Presets=meta.Presets,ActivePresetId=meta.ActivePresetId};
+            }
+            return null;
+        }
+    }
     static Workspace ReadWorkspaceRecovering(Space mode,string path) {
         string backup=path+".bak";
         Exception failure=null;

@@ -6,6 +6,7 @@ internal sealed class PendingRequest {
     public string Protocol {get;set;}
     public string ModelPath {get;set;}
     public string[] Exclusions {get;set;}
+    public bool ToolEffectsPossible {get;set;}
 }
 
 internal sealed class RetryItem {

@@ -149,11 +149,11 @@ def verify(root):
             return str(error)
         raise AssertionError("An invalid Codex call succeeded.")
 
-    def approval(job, number=1):
+    def approval(job, number=1, kind="codex_turn"):
         def lookup(data):
             for item in data["approvals"]:
                 match = next((t for t in data["tasks"] if t["job_id"] == job and t["round"] == number), None)
-                if match and item["id"] == match["approval_id"]:
+                if match and item["kind"] == kind and item["id"] == match["approval_id"]:
                     return item
         return wait_for_snapshot(snapshot, lookup)
 
@@ -303,6 +303,99 @@ def verify(root):
         summary = bounded_summary("Finding main.py:12\nC:\\Private\\file.txt\nhttps://example.test/\nAPI key: sk-abcdefghijklm", 160)
         assert "main.py:12" in summary and not any(word in summary for word in ("Private", "example.test", "sk-"))
         print("PASS scope and directory replacement, cancel ACK, settings shutdown, persisted restart and summary filtering")
+
+        scope("one", "edit-v1")
+        source = project / "main.py"
+        before, after = b"\xef\xbb\xbfstart\r\nvalue = 1\r\n", b"\xef\xbb\xbfstart\r\nvalue = 2\r\n"
+        source.write_bytes(before)
+        answer = root / "edit-answer.json"
+        valid_answer = {"summary": "Changed the value.", "old_text": "value = 1\n", "new_text": "value = 2\n"}
+        serve.atomic_json(answer, valid_answer)
+        fixture.mode = "edit"
+        app, tools = registered(fixture)
+        edit, status = tools["codex_propose_edit"], tools["codex_status"]
+
+        def draft(request_id):
+            receipt = edit(request_id, "Update value", "Implement approved change", "main.py", "edit-v1")
+            assert receipt["status"] == "pending_approval", receipt
+            assert edit(request_id, "Update value", "Implement approved change", "main.py", "edit-v1") == receipt
+            job = receipt["job_id"]
+            run = approval(job)
+            assert run["kind"] == "codex_turn" and run["detail"]["change_path"] == "main.py"
+            decide(run["id"])
+            return job, run["id"]
+
+        with authenticated(owner):
+            async with app.router.lifespan_context(app):
+                must_fail(lambda: edit("escape", "Update", "Implement", "../main.py", "edit-v1"), "project-relative")
+                assert edit("stale", "Update", "Implement", "main.py", "old")["status"] == "project_changed"
+                job, run_id = draft("edit-restart")
+                proposed = wait_for(lambda: (result := status(job)).get("change_status") == "pending" and result)
+                diff = approval(job, kind="codex_apply")
+                assert diff["kind"] == "codex_apply" and diff["id"] != run_id
+                assert "-value = 1\n+value = 2" in diff["detail"]["diff"]
+                assert proposed["result"] == "Changed the value." and "new_text" not in str(proposed)
+                assert source.read_bytes() == before
+                must_fail(lambda: tools["command_poll"](diff["id"]), "Unknown")
+                with authenticated(principal(client="other-edit-client")):
+                    must_fail(lambda: status(job), "Unknown task.")
+
+        app, tools = registered(fixture)
+        edit, status = tools["codex_propose_edit"], tools["codex_status"]
+        with authenticated(owner):
+            async with app.router.lifespan_context(app):
+                assert approval(job, kind="codex_apply")["id"] == diff["id"] and source.read_bytes() == before
+                original_atomic_json = serve.atomic_json
+
+                def fail_manifest(path, data):
+                    if path.name == "manifest.json":
+                        raise OSError("Fixture interrupted checkpoint publication.")
+                    return original_atomic_json(path, data)
+
+                with patch.object(serve, "atomic_json", side_effect=fail_manifest):
+                    decide(diff["id"])
+                    wait_for(lambda: status(job).get("change_status") == "recovery_pending")
+                    assert source.read_bytes() == after
+                final = wait_for(lambda: (result := status(job)).get("change_status") == "applied" and result)
+                assert final["checkpoint_id"] == diff["id"]
+                checkpoint = state / "checkpoints" / final["checkpoint_id"]
+                manifest = json.loads((checkpoint / "manifest.json").read_text(encoding="utf-8"))
+                assert manifest["files"][0]["AfterHash"] == sha256(after).hexdigest()
+                assert (checkpoint / "0.bin").read_bytes() == before
+                assert [e["state"] for e in final["events"] if e["kind"] == "file_change"] == ["recovery_pending", "applied"]
+                decide(diff["id"])
+                assert status(job)["change_status"] == "applied" and source.read_bytes() == after
+                print("PASS distinct edit approvals, desktop-only diff, restart, checkpoint recovery and duplicate approval")
+
+                source.write_bytes(before)
+                rejected, _ = draft("edit-reject")
+                decide(approval(rejected, kind="codex_apply")["id"], False)
+                wait_for(lambda: status(rejected).get("change_status") == "denied")
+                assert source.read_bytes() == before
+
+                stale, _ = draft("edit-conflict")
+                stale_approval = approval(stale, kind="codex_apply")["id"]
+                external = b"external work\n"
+                source.write_bytes(external)
+                decide(stale_approval)
+                wait_for(lambda: status(stale).get("change_status") == "conflict")
+                assert source.read_bytes() == external and not (state / "checkpoints" / stale_approval).exists()
+
+                source.write_bytes(before)
+                serve.atomic_json(answer, {**valid_answer, "path": "another.py"})
+                invalid, _ = draft("edit-invalid")
+                invalid_status = wait_for(lambda: (result := status(invalid))["status"] == "failed" and result)
+                assert invalid_status["reason"] == "invalid_file_proposal" and source.read_bytes() == before
+
+                serve.atomic_json(answer, valid_answer)
+                switched, _ = draft("edit-switch")
+                switched_approval = approval(switched, kind="codex_apply")["id"]
+                scope("two", "edit-v2")
+                decide(switched_approval)
+                wait_for_snapshot(snapshot, lambda data: any(t["job_id"] == switched and t["change_status"] == "conflict"
+                                                            for t in data["tasks"]))
+                assert source.read_bytes() == before and not (state / "checkpoints" / switched_approval).exists()
+                print("PASS edit rejection, stale file, invalid model output and project switch")
 
     asyncio.run(checks())
 

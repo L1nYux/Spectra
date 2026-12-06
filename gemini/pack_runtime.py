@@ -47,6 +47,7 @@ with ZipFile(output, "w", ZIP_DEFLATED, compresslevel=6) as zip_file:
     zip_file.write(project / "codex_bridge.py", "codex_bridge.py")
     zip_file.write(project / "codex_gemini.py", "codex_gemini.py")
     zip_file.write(project / "codex_snapshot.py", "codex_snapshot.py")
+    zip_file.write(project / "codex_windows.py", "codex_windows.py")
     for source in sorted(wheel_target.rglob("*")):
         if not source.is_file():
             continue

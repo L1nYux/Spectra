@@ -33,7 +33,7 @@ jobs:
             git -C .build/llama-sparse sparse-checkout set cmake common ggml include licenses src vendor
             if ($LASTEXITCODE) { exit $LASTEXITCODE }
           }
-      - name: Build bundled runtime and desktop app
+      - name: Build bundled runtime and package Windows CPU release
         shell: pwsh
         run: |
           $env:Path = "C:\ProgramData\chocolatey\bin;C:\ProgramData\mingw64\mingw64\bin;$env:Path"
@@ -41,15 +41,29 @@ jobs:
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           python gemini/pack_runtime.py .build/lsm-python .build/gemini-runtime.zip
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          ./build.ps1
+          $tunnelVersion = '2026.11.2'
+          Invoke-WebRequest -Uri "https://github.com/cloudflare/cloudflared/releases/download/$tunnelVersion/cloudflared-windows-amd64.exe" -OutFile .build/cloudflared.exe
+          Invoke-WebRequest -Uri "https://raw.githubusercontent.com/cloudflare/cloudflared/$tunnelVersion/LICENSE" -OutFile .build/cloudflared-LICENSE.txt
+          ./package.ps1 -Backend cpu -OutputDirectory .build/ci-release
+      - name: Verify extracted Windows CPU release
+        shell: pwsh
+        run: |
+          ./tests/verify-release.ps1 -PackagePath .build/ci-release/Spectra-win-x64.zip `
+            -OutputDirectory .build/ci-release-check -ExpectedCommit $env:GITHUB_SHA -RequireCloudflared
       - name: Regression, Gemini, and offline eval
         shell: pwsh
         run: |
-          ./tests/verify.ps1
-          ./tests/verify.ps1 -GeminiRuntime
-          ./tests/verify.ps1 -Eval
-          ./tests/verify.ps1 -ComfyUI
-          ./tests/verify.ps1 -GeminiUnpack
+          $app = (Resolve-Path .build/ci-release-check/extracted/Spectra-win-x64/Spectra.exe).Path
+          ./tests/verify.ps1 -AppPath $app
+          ./tests/verify.ps1 -AppPath $app -GeminiRuntime
+          ./tests/verify.ps1 -AppPath $app -GeminiFileRecovery
+          ./tests/verify.ps1 -AppPath $app -Eval
+          ./tests/verify.ps1 -AppPath $app -ComfyUI
+          ./tests/verify.ps1 -AppPath $app -Streaming
+          ./tests/verify-comfy-tasks.ps1 -AppPath $app -OutputDirectory .build/ci-comfy-tasks
+          $model = (Resolve-Path .build/release-models/SmolLM2-135M-Instruct.Q4_K_M.gguf).Path
+          ./tests/verify-comfy-tasks.ps1 -AppPath $app -OutputDirectory .build/ci-connection-diagnostics -DiagnosticModelPath $model
+          ./tests/verify.ps1 -AppPath $app -GeminiUnpack
           $env:PYTHONPATH = (Resolve-Path '.build/lsm-python').Path
           python tests/check_gemini.py gemini/serve.py --projects --approvals
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
@@ -63,3 +77,15 @@ jobs:
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           python tests/check_codex_gemini.py
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - name: Upload verified CPU release candidate
+        uses: actions/upload-artifact@v7
+        with:
+          name: Spectra-win-x64-cpu-${{ github.sha }}
+          if-no-files-found: error
+          path: |
+            .build/ci-release/Spectra-win-x64.zip
+            .build/ci-release/SHA256SUMS.txt
+            .build/ci-release/build-manifest.json
+            .build/ci-release-check/verification.json
+            .build/ci-release-check/gemini-unpack.log
+            .build/ci-release-check/inference.log

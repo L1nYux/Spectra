@@ -55,11 +55,19 @@
 
 这里的节点 ID 和输入名必须对应实际文件。ComfyUI 的画布 JSON（包含 nodes/links）不可直接执行，需要启用开发选项后导出 API 格式。也可直接传入 `workflow` 对象，和 `path` 二选一。
 
-`run` 返回 submitted 仅代表已入队。用 `comfyui_query(action="history", prompt_id="…")` 查询完成/失败和输出描述，再把 filename、subfolder 传给 download。查询历史记录可以轮询，不阻塞等待整段图像/视频生成；当前没有 WebSocket 实时预览。
+`run` 返回 submitted 表示 ComfyUI 已接收提交。也可用 `comfyui_query(action="history", prompt_id="…")` 查询状态和输出描述，再把 filename、subfolder 传给 download。
 
 Gemini 网页无法直接打开 `127.0.0.1` 输出链接。先下载到项目，再调用 `file_read_media` 查看；大视频也可使用原有网页文件快传。
 
-遇到提交超时先查 queue/history，避免重复提交；适配器不会自动重试 POST。`interrupt` 作用于 ComfyUI 当前全局任务，使用前应确认用户确实要停止它。
+## 任务中心
+
+打开「任务中心 → ComfyUI」，可检查来自本地、API 和 Gemini 的提交。记录包含原连接、来源和提交时的项目。同一连接上的相同任务 ID 只显示一行，切换连接设置和重启 Spectra 后仍按原地址查询。面板打开并选中时分批轮询，已完成或失败的记录保留最后结果。ComfyUI 可达但队列和历史都没有记录时显示「状态未知」。
+
+打开「详情与输出」可读失败节点与错误、预览支持的图片，并按现有审批保存到提交时的项目。任务中心会在审批前及写入前核对项目目录标识。旧任务需要先选择项目，再在审批中确认完整路径。目标须为已有项目目录中的新文件。图片预览读取至多 8 MiB，使用本机支持的解码格式。
+
+提交超时时会保留「提交结果待确认」。点「查队列和历史」可查看原连接当前队列和最近历史。只有服务器返回唯一匹配的提交标记时，才会自动关联任务 ID。适配器不会自动重试提交。
+
+「取消排队」请求从指定连接的等待队列移除任务。模型工具和任务中心共用取消回执。队列和历史暂时查不到任务时，面板保留「已请求取消」并低频查询。如果服务随后报告「运行中」，面板会恢复常规轮询。选择「全局中断」时，审批会列出连接和作用范围。它会中断该连接上当前执行的任务，范围包括其他客户端提交的任务。
 
 ## 开发与验证
 
@@ -74,10 +82,13 @@ python tests/check_comfy.py
 $env:PYTHONPATH = "$PWD/.build/lsm-python"
 python tests/check_comfy_gemini.py
 ./tests/verify.ps1 -ComfyUI
+# 以下验收需要本机回环网络和本次构建的 EXE：
+./tests/verify-comfy-tasks.ps1 -AppPath .build/Spectra.exe
+./tests/verify-comfy-tasks.ps1 -AppPath .build/Spectra.exe -LiveUrl http://127.0.0.1:8188
 # 允许本机网络的环境中，还应运行完整 OAuth/HTTP 测试：
 python tests/check_gemini.py gemini/serve.py --projects --approvals
 ```
 
-`check_comfy.py` 使用 HTTP 拦截验证请求，无需 GPU 或服务；`check_comfy_gemini.py` 直接测试真实注册的 Gemini 工具处理函数和授权/审批语义；桌面验证覆盖本地/API 工具权限、审批内容、打包的子进程及配置 UI。它们不会进行真实付费生成。
+`check_comfy.py` 使用 HTTP 拦截验证请求，`check_comfy_gemini.py` 直接测试实际注册的 Gemini 工具处理函数及审批语义。桌面任务验收默认启动两个临时回环夹具。指定 `-LiveUrl` 后会查询该连接的真实队列，仅在队列空闲时提交一张 16×16 的本机纯色图片。
 
 原生接口参考：[ComfyUI Server Routes](https://docs.comfy.org/development/comfyui-server/comms_routes)。

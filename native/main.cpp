@@ -374,7 +374,11 @@ int main() {
         std::string line;
         try {
             while (std::getline(std::cin, line)) {
-                try { runtime.run(json::parse(line)); }
+                try {
+                    const auto request = json::parse(line);
+                    if (request == json{{"op", "ping"}, {"version", 1}}) frame('H', "spectra-local/1");
+                    else runtime.run(request);
+                }
                 catch (const RequestError & e) { frame('E', e.what()); }
                 catch (const json::exception &) { frame('E', "json"); }
                 catch (const std::runtime_error & e) {

@@ -31,17 +31,31 @@ internal static class OnlineProviders {
         return result;
     }
 
-    internal static async Task<string[]> Models(ProviderPreset preset,CancellationToken token,HttpClient httpClient=null) {
+    internal static Task<TransportResult> ProbeText(ProviderPreset preset,CancellationToken token,HttpClient client=null,
+        OnlineTimeouts limits=null,Action<int> diagnosticHeaders=null,Action<StreamEvent> onEvent=null) {
+        var config=Store.Json().Deserialize<ProviderPreset>(Store.Json().Serialize(preset));
+        config.AnthropicThinking="";config.ReasoningEffort="";config.OmitTemperature=true;config.CachePrompt=false;
+        limits=limits??OnlineTimeouts.Default;
+        IModelTransport transport=config.Protocol=="anthropic"
+            ?(IModelTransport)new AnthropicTransport(config,client,limits,diagnosticHeaders)
+            :new OpenAiCompatTransport(config,client,limits,diagnosticHeaders);
+        return transport.StreamAsync(new ChatRequest{MaxTokens=32,Messages=new[]{new Message{role="user",content="Reply with OK."}}},onEvent,token);
+    }
+
+    internal static Task<string[]> Models(ProviderPreset preset,CancellationToken token,HttpClient httpClient=null) {
+        return ProbeModels(preset,token,httpClient,null,null);
+    }
+    internal static async Task<string[]> ProbeModels(ProviderPreset preset,CancellationToken token,HttpClient httpClient,
+        OnlineTimeouts limits,Action<int> diagnosticHeaders) {
         var models=new SortedSet<string>(StringComparer.Ordinal);
         var cursors=new HashSet<string>(StringComparer.Ordinal);
         var client=httpClient??Engine.ClientFor(preset.UseSystemProxy);
         string path="models";
         for(int page=0;page<20;page++) {
-            using(var response=await OpenAiCompatTransport.Connect(preset,client,path,null,false,token).ConfigureAwait(false))
-            using(token.Register(response.Dispose))
-            using(var reader=new StreamReader(await response.Content.ReadAsStreamAsync().ConfigureAwait(false),Encoding.UTF8)) {
+            using(var response=await OpenAiCompatTransport.Connect(preset,client,path,null,false,token,limits,diagnosticHeaders).ConfigureAwait(false))
+            using(var reader=new StreamReader(await OnlineStreamDeadline.WaitAsync(response.Content.ReadAsStreamAsync(),token,late=>late.Dispose()).ConfigureAwait(false),Encoding.UTF8)) {
                 var chars=new char[4096];var json=new StringBuilder();int count;
-                while((count=await reader.ReadAsync(chars,0,chars.Length).ConfigureAwait(false))!=0) {
+                while((count=await OnlineStreamDeadline.WaitAsync(reader.ReadAsync(chars,0,chars.Length),token).ConfigureAwait(false))!=0) {
                     token.ThrowIfCancellationRequested();
                     if(json.Length+count>2097152)throw new InvalidDataException("模型列表响应超过 2 MiB。");
                     json.Append(chars,0,count);

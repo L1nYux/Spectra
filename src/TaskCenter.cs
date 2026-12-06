@@ -9,8 +9,13 @@ namespace L1nyux {
 public sealed partial class MainWindow {
     Window taskCenter;
 
-    void OpenTaskCenter() {
-        if(taskCenter!=null){taskCenter.Activate();return;}
+    void OpenTaskCenter() {ShowTaskCenter(false);}
+
+    void ShowTaskCenter(bool comfy) {
+        if(taskCenter!=null) {
+            if(comfy)((TabControl)taskCenter.Content).SelectedIndex=1;
+            taskCenter.Activate();return;
+        }
         var dialog=new Window{Title="任务中心",Owner=this,Width=610,Height=480,MinWidth=420,MinHeight=300,ShowInTaskbar=false,
             WindowStartupLocation=WindowStartupLocation.CenterOwner};
         taskCenter=dialog;UiChrome.ApplyWindowTheme(dialog,darkMode,AccentHex());
@@ -39,26 +44,30 @@ public sealed partial class MainWindow {
             }
             if(filter==0||filter==2)foreach(var approval in approvals) {
                 var item=approval;
-                if(Convert.ToString(item["kind"])=="codex_turn")continue;
+                if(new[]{"codex_turn","codex_apply"}.Contains(Convert.ToString(item["kind"])))continue;
                 AddTaskRow(rows,Convert.ToString(item["summary"]),"Gemini 网页桥接","待审批",new[]{ChipBtn("审查",()=>ReviewGeminiRequest(bridge,item))});
             }
             foreach(var item in codexTasks) {
                 var approval=approvals.FirstOrDefault(a=>Convert.ToString(a["id"])==item.approval_id);
                 bool active=CodexInProgress(item.status),waiting=codexLive&&approval!=null;
-                if(filter==1&&(!active||!codexLive)||filter==2&&!waiting||filter==3&&active)continue;
+                bool changePending=item.change_status=="pending"||item.change_status=="recovery_pending";
+                if(filter==1&&(!(active||changePending)||!codexLive)||filter==2&&!waiting||filter==3&&(active||changePending))continue;
                 var actions=new List<Button>();
-                if(waiting)actions.Add(ChipBtn("审查",()=>ReviewGeminiRequest(bridge,approval)));
+                if(waiting)actions.Add(ChipBtn(item.change_status=="pending"?"查看改动":"审查",()=>ReviewGeminiRequest(bridge,approval)));
                 if(codexLive&&active&&item.status!="stopping")actions.Add(GhostBtn("停止",()=>{
                     try {if(bridge==gemini)bridge.CancelCodex(item);}
                     catch(Exception error){Notice(error.Message);}
                 }));
                 if(!String.IsNullOrWhiteSpace(item.result))actions.Add(GhostBtn("摘要",()=>OpenCodexSummary(dialog,item)));
                 var project=GeminiProjects.Find(item.project_id);
-                string state=CodexState(item.status);
-                if(!codexLive&&active)state="桥接离线 · 上次为"+state;
+                string state=CodexChangeState(item.change_status)??CodexState(item.status);
+                if(item.status=="completed"&&item.reason=="no_file_change_proposed")state="未建议改动";
+                if(!codexLive&&(active||changePending))state="桥接离线 · 上次为"+state;
                 else if(codexLive&&item.status=="pending_approval"&&!waiting)state="正在确认审批";
+                else if(codexLive&&item.change_status=="pending"&&!waiting)state="正在确认改动审批";
                 string detail="第 "+item.round+" 轮"+(project==null?"":" · "+project.Name);
-                var excerpt=ContextManager.Excerpt(item.result??item.reason,150);
+                if(!String.IsNullOrEmpty(item.change_path))detail+=" · "+item.change_path;
+                var excerpt=ContextManager.Excerpt(item.change_reason??item.result??item.reason,150);
                 if(!String.IsNullOrWhiteSpace(excerpt))detail+=" · "+excerpt;
                 AddTaskRow(rows,"Codex · "+(item.title??item.job_id),detail,state,actions);
             }
@@ -69,7 +78,7 @@ public sealed partial class MainWindow {
                 if(item.Workspace.Chats.Contains(item.Chat)&&item.Chat.Visible)
                     actions.Add(GhostBtn("打开会话",()=>OpenTaskConversation(item)));
                 if(waiting)actions.Add(ChipBtn("审查",()=>{if(item.ApprovalWindow!=null)item.ApprovalWindow.Activate();}));
-                if(active)actions.Add(GhostBtn("停止",()=>{if(runs.Find(item.Workspace.Mode,item.Chat.Id)==item)item.Cancellation.Cancel();}));
+                if(active)actions.Add(GhostBtn("停止",()=>{if(runs.Find(item.Workspace.Mode,item.Chat.Id)==item)item.RequestStop();}));
                 string details=String.Join(" · ",new[]{item.Comparison?"回复版本":item.Workspace.Mode==Space.Local?"本地":"联网",
                     item.Model,item.Started.ToLocalTime().ToString("HH:mm"),ContextManager.Excerpt(item.Approval??item.Outcome,150)}.Where(value=>!String.IsNullOrEmpty(value)));
                 AddTaskRow(rows,item.Chat.Title(),details,StateOf(item),actions);
@@ -78,12 +87,16 @@ public sealed partial class MainWindow {
         };
         var timer=new DispatcherTimer{Interval=TimeSpan.FromMilliseconds(650)};
         timer.Tick+=(s,e)=>update();filters.SelectionChanged+=(s,e)=>update();
+        var tabs=new TabControl();Named(tabs,"任务类型");
+        tabs.Items.Add(new TabItem{Header="对话与审批",Content=layout});
+        tabs.Items.Add(BuildComfyTaskTab(dialog));
         dialog.Closed+=(s,e)=>{timer.Stop();taskCenter=null;};
-        dialog.Content=layout;update();timer.Start();dialog.Show();
+        if(comfy)tabs.SelectedIndex=1;
+        dialog.Content=tabs;update();timer.Start();dialog.Show();
     }
 
     void OpenCodexSummary(Window owner,GeminiRuntime.CodexTask task) {
-        var window=new Window{Owner=owner,Title="Codex 审查摘要",Width=640,Height=430,MinWidth=370,MinHeight=220,
+        var window=new Window{Owner=owner,Title="Codex 任务摘要",Width=640,Height=430,MinWidth=370,MinHeight=220,
             ShowInTaskbar=false,WindowStartupLocation=WindowStartupLocation.CenterOwner};
         UiChrome.ApplyWindowTheme(window,darkMode,AccentHex());
         window.Content=new TextBox {Text=task.result,Margin=new Thickness(18),IsReadOnly=true,TextWrapping=TextWrapping.Wrap,
@@ -92,6 +105,18 @@ public sealed partial class MainWindow {
     }
     static bool CodexInProgress(string state) {
         return state=="pending_approval"||state=="queued"||state=="starting"||state=="running"||state=="stopping";
+    }
+    static string CodexChangeState(string state) {
+        switch(state) {
+            case "pending": return "改动待审批";
+            case "applied": return "改动已应用";
+            case "denied": return "改动已拒绝";
+            case "conflict": return "改动冲突";
+            case "expired": return "改动审批已失效";
+            case "recovery_pending": return "改动待恢复";
+            case "interrupted": return "改动应用中断";
+            default: return null;
+        }
     }
     static string CodexState(string state) {
         switch(state) {

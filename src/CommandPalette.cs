@@ -68,6 +68,7 @@ public sealed partial class MainWindow {
         if(!GeminiPage)add("切换到 Gemini 网页工程",OpenGeminiMode);
         add("打开存储与缓存",()=>Navigate(GeminiPage?"gemini-storage":"storage"));
         add("打开任务中心",OpenTaskCenter);
+        add("连接诊断",OpenConnectionDiagnostics);
         add("外观与光学主题设置",OpenAppearanceWindow);
         add("切换光效档位（完整 / 专注 / 静默）",CycleOpticsLevel);
         if(GeminiPage) {

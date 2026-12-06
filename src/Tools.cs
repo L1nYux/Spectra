@@ -27,6 +27,7 @@ public sealed class ToolContext {
     public RequestTrace Trace {get;set;}
     public string ProtectedModelKey {get;set;}
     public List<string> Warnings {get;set;}
+    internal Func<CancellationToken,Task> BeforeWriteTool {get;set;}
     public ToolContext(){Permission=PermissionMode.AskBeforeWrite;Warnings=new List<string>();}
 }
 public interface IToolProvider {
@@ -63,7 +64,10 @@ public sealed class ToolRegistry {
                 var approval=ApprovalRequest.Create(request,context,entry.Spec);
                 var decision=await Approvals.DecideAsync(approval,context,token).ConfigureAwait(false);
                 if(!decision.Approved){denied=true;throw new InvalidOperationException("操作被拒绝："+decision.Reason);}
+                token.ThrowIfCancellationRequested();
+                if(context.BeforeWriteTool!=null)await context.BeforeWriteTool(token).ConfigureAwait(false);
             }
+            token.ThrowIfCancellationRequested();
             result=await entry.Provider.ExecuteAsync(new ToolCallRequest {CallId=request.CallId,Name=entry.Original,ArgumentsJson=request.ArgumentsJson},context,token).ConfigureAwait(false);
             result.CallId=request.CallId;result.Name=request.Name;
             if(context.Hooks!=null) {

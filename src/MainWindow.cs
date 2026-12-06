@@ -20,16 +20,36 @@ using System.Windows.Threading;
 
 namespace L1nyux {
 public static class Program {
-    [STAThread] public static void Main() {
+    [STAThread] public static void Main(string[] args) {
+        bool smoke=args.Length>0 && args[0]=="--verify-startup";
         bool first;
-        using(var guard=new Mutex(true,@"Local\L1nyux.Harness.Desktop.v1",out first)) {
+        string mutex=@"Local\L1nyux.Harness.Desktop.v1"+(smoke?".Verification":"");
+        using(var guard=new Mutex(true,mutex,out first)) {
+            if(!first && smoke) { Environment.ExitCode=1; return; }
             if(!first) { MessageBox.Show("Spectra 已在运行。","Spectra"); return; }
             try {
+                if(smoke) {
+                    if(args.Length!=2)throw new ArgumentException("Supply an empty directory for startup verification.");
+                    string data=LocalRuntime.ValidateLocalPath(args[1]);
+                    if(Directory.EnumerateFileSystemEntries(data).Any())throw new ArgumentException("The startup verification directory must be empty.");
+                    Store.RootOverride=data;
+                }
                 try {ServicePointManager.SecurityProtocol=SecurityProtocolType.Tls12 | (SecurityProtocolType)12288;}
                 catch(NotSupportedException) {ServicePointManager.SecurityProtocol=SecurityProtocolType.Tls12;}
                 catch(ArgumentException) {ServicePointManager.SecurityProtocol=SecurityProtocolType.Tls12;}
-                var app=new Application(); app.Run(new MainWindow(Store.Load,Store.Save,Store.StartupMode(),Store.RememberMode,Store.DarkTheme(),Store.RememberTheme));
-            } catch(Exception e) { MessageBox.Show(e.Message,"Spectra",MessageBoxButton.OK,MessageBoxImage.Error); }
+                var app=new Application();
+                var window=new MainWindow(Store.Load,Store.Save,Store.StartupMode(),Store.RememberMode,Store.DarkTheme(),Store.RememberTheme);
+                bool rendered=false;
+                if(smoke)window.ContentRendered+=(s,e)=>{
+                    rendered=true;
+                    window.Dispatcher.BeginInvoke(new Action(window.Close),DispatcherPriority.ApplicationIdle);
+                };
+                int code=app.Run(window);
+                if(smoke)Environment.ExitCode=rendered?code:1;
+            } catch(Exception e) {
+                if(smoke) { Console.Error.WriteLine(e); Environment.ExitCode=1; }
+                else MessageBox.Show(e.Message,"Spectra",MessageBoxButton.OK,MessageBoxImage.Error);
+            }
         }
     }
 }
@@ -464,7 +484,8 @@ public sealed partial class MainWindow : Window {
             headerActions.Children.Add(auditBtn);
         }
         var tasks=GhostBtn("任务",OpenTaskCenter);Named(tasks,"任务中心");tasks.ToolTip="任务中心";
-        headerActions.Children.Add(tasks);headerActions.Visibility=Visibility.Visible;headerDivider.Visibility=Visibility.Visible;
+        var diagnostics=GhostBtn("诊断",OpenConnectionDiagnostics);Named(diagnostics,"连接诊断");diagnostics.ToolTip="连接诊断";
+        headerActions.Children.Add(tasks);headerActions.Children.Add(diagnostics);headerActions.Visibility=Visibility.Visible;headerDivider.Visibility=Visibility.Visible;
 
         Find<TextBlock>("ModeSubLabel").Text=geminiPage?"Gemini MCP 桥接":Local?"本地离线推理":"HTTPS API 联网";
 
@@ -785,7 +806,7 @@ public sealed partial class MainWindow : Window {
         var toolbar=new DockPanel {Margin=new Thickness(0,6,0,0)};
         box.Children.Add(toolbar);
 
-        send=Btn("发送",()=>{if(pendingChat!=null)pendingChat.Cancellation.Cancel();else SendChat();},true);
+        send=Btn("发送",()=>{if(pendingChat!=null)pendingChat.RequestStop();else SendChat();},true);
         send.ToolTip=SendShortcut+" 发送";send.MinWidth=74;send.Padding=new Thickness(16,6,16,6);
         if(pendingChat!=null) {send.Content=pendingChat.Queued?"取消排队":"停止生成";send.Background=Ink("#C23B2B");send.BorderBrush=Ink("#C23B2B");}
         DockPanel.SetDock(send,Dock.Right);toolbar.Children.Add(send);
@@ -1105,8 +1126,10 @@ public sealed partial class MainWindow : Window {
             var selectedPreset=snapshot.ActivePreset();
             recovery=new PendingRequest{ProjectId=chat.ProjectId,PresetId=snapshot.ActivePresetId,ModelPath=snapshot.Profile.ModelPath,
                 Endpoint=selectedPreset==null?null:selectedPreset.Endpoint,Protocol=selectedPreset==null?null:selectedPreset.Protocol,
-                Exclusions=captured.NextRequestExclusions.ToArray()};
+                Exclusions=captured.NextRequestExclusions.ToArray(),
+                ToolEffectsPossible=retry!=null&&(retry.Request.ToolEffectsPossible||retry.ChangedFiles)};
             chat.Pending=new Turn {Id=turnId,User=pending.Draft,Model=pending.Model,
+                Answer=retry==null?null:retry.Input.Answer,Reasoning=retry==null?"":retry.Input.Reasoning,
                 Attachments=retry==null?originalAttachments:retry.Input.Attachments};
             chat.Recovery=recovery;
             if(retry==null){
@@ -1125,12 +1148,24 @@ public sealed partial class MainWindow : Window {
         ReturnToLatestHistory();
         dirty=false;draftDirtyOnly=false;autosave.Stop();
         runs.Add(pending);var cts=pending.Cancellation;
-        string error=null;Turn completed=null;bool failureCard=false;
+        string error=null;Turn completed=null;bool failureCard=false,wasStopped=false;
+        string partialAnswer="",partialReasoning="";
         ToolContext context=null;
         try {
             if(ToolsEnabled(pending.Chat)&&ContextManager.ToolsAllowed(snapshot,snapshot.Current())) {
                 context=new ToolContext {Mode=w.Mode,ChatId=pending.Chat.Id,TurnId=turnId,Permission=PermissionFor(pending.Chat),
-                    Project=w.Projects.Find(pending.Chat.ProjectId),ApprovalGate=(item,token)=>AskToolAsync(pending.Workspace,pending.Chat,item,token)};
+                    Project=w.Projects.Find(pending.Chat.ProjectId),ApprovalGate=(item,token)=>AskToolAsync(pending.Workspace,pending.Chat,item,token),
+                    BeforeWriteTool=token=>Dispatcher.InvokeAsync(()=>{
+                        token.ThrowIfCancellationRequested();
+                        if(recovery.ToolEffectsPossible)return;
+                        recovery.ToolEffectsPossible=true;
+                        try {
+                            if(DiskPersistence)Store.SaveChatDraft(pending.Workspace,pending.Chat);else save(pending.Workspace);
+                        } catch {
+                            recovery.ToolEffectsPossible=false;
+                            throw;
+                        }
+                    }).Task};
                 if(DiskPersistence&&context.Project!=null)context.Checkpoints=new CheckpointManager(context);
             }
             Compaction autoSummary=null;
@@ -1147,17 +1182,23 @@ public sealed partial class MainWindow : Window {
                         Diagnostics.Log("context.compaction","warn",Diagnostics.SafeText(summaryError.Message));
                     }
                 }
-                return await Engine.Send(snapshot,captured,pending.Draft,value=>Dispatcher.BeginInvoke(new Action(()=>{
-                if(closing || value.Length==0)return;
-                pending.Answer=value;
-                if(ViewingPending&&pendingChat==pending&&!streamRefresh.IsEnabled)streamRefresh.Start();
-            })),value=>Dispatcher.BeginInvoke(new Action(()=>{
-                if(closing || value.Length==0)return;
-                pending.Reasoning=value;
-                if(!ViewingPending || pendingChat!=pending || liveReasoning==null)return;
-                bool bottom=scroll.ScrollableHeight-scroll.VerticalOffset<40;
-                liveReasoning.Text=value;liveReasoningSection.Visibility=Visibility.Visible;if(bottom)scroll.ScrollToEnd();
-                })),context,new WindowObserver(this,pending),cts.Token);
+                return await Engine.Send(snapshot,captured,pending.Draft,value=>{
+                    partialAnswer=value;
+                    Dispatcher.BeginInvoke(new Action(()=>{
+                        if(closing || value.Length==0)return;
+                        pending.Answer=value;
+                        if(ViewingPending&&pendingChat==pending&&!streamRefresh.IsEnabled)streamRefresh.Start();
+                    }));
+                },value=>{
+                    partialReasoning=value;
+                    Dispatcher.BeginInvoke(new Action(()=>{
+                        if(closing || value.Length==0)return;
+                        pending.Reasoning=value;
+                        if(!ViewingPending || pendingChat!=pending || liveReasoning==null)return;
+                        bool bottom=scroll.ScrollableHeight-scroll.VerticalOffset<40;
+                        liveReasoning.Text=value;liveReasoningSection.Visibility=Visibility.Visible;if(bottom)scroll.ScrollToEnd();
+                    }));
+                },context,new WindowObserver(this,pending),cts.Token);
             },()=>{
                 if(ViewingPending&&pendingChat==pending&&send!=null){send.Content="停止生成";RefreshLiveMarkdown();}
             });
@@ -1179,16 +1220,21 @@ public sealed partial class MainWindow : Window {
                 if(!pending.Chat.Turns.Any(t=>t.Id==completed.Id))pending.Chat.Turns.Add(completed);
                 error="回复已保留，保存时发生错误："+e.Message;
             } else {
-                error=cts.IsCancellationRequested?"生成已停止或超时。":ErrorText(e,pending.Workspace.Mode==Space.Local);
+                bool cancelled=e is OperationCanceledException&&cts.IsCancellationRequested;
+                wasStopped=cancelled&&pending.StopRequested;
+                error=cancelled?pending.CancellationMessage:ErrorText(e,pending.Workspace.Mode==Space.Local);
                 bool changedFiles=context!=null&&context.Checkpoints!=null&&context.Checkpoints.HasChanges;
-                pending.Chat.AddRetry(pending.Chat.Pending,recovery,error,changedFiles);
+                var input=pending.Chat.Pending;
+                if(partialAnswer.Length>0||partialReasoning.Length>0) {
+                    input.Answer=partialAnswer;input.Reasoning=partialReasoning;
+                }
+                pending.Chat.AddRetry(input,recovery,error,changedFiles);
                 failureCard=true;
             }
         }
         finally {
             pending.Chat.Pending=null;
             pending.Chat.Recovery=null;
-            bool wasCancelled=cts.IsCancellationRequested;
             if(w==pending.Workspace)RefreshWorkspaceSearch();
             try {
                 if(DiskPersistence && (completed==null || error==null))Store.SaveChatDraft(pending.Workspace,pending.Chat);
@@ -1202,12 +1248,12 @@ public sealed partial class MainWindow : Window {
                 if(w==pending.Workspace)Changed();
                 error=(error==null?"":error+"\n")+"无法保存「"+pending.Chat.Title()+"」的生成结果。"+e.Message;
             }
-            runs.Finish(pending,error==null?"已完成":wasCancelled?"已停止":"失败",error);
+            runs.Finish(pending,error==null?"已完成":wasStopped?"已停止":"失败",error);
             if(!closing) {
                 VisualEffects.UpdateHorizonAura(horizonAura,AccentTextHex(),darkMode,runs.HasActiveRuns);
                 if(runs.HasActiveRuns) VisualEffects.SetSemanticEdgeAura(semanticEdgeAura,"streaming",AccentTextHex());
                 else if(error==null) VisualEffects.SetSemanticEdgeAura(semanticEdgeAura,"done",AccentTextHex());
-                else if(!wasCancelled) VisualEffects.SetSemanticEdgeAura(semanticEdgeAura,"error",AccentTextHex());
+                else if(!wasStopped) VisualEffects.SetSemanticEdgeAura(semanticEdgeAura,"error",AccentTextHex());
                 else VisualEffects.SetSemanticEdgeAura(semanticEdgeAura,"idle",AccentTextHex());
                 if(page=="chat"&&w==pending.Workspace&&Chat==pending.Chat) {
                     if(completed!=null&&error==null&&liveCard!=null&&feed.Children.Contains(liveCard)) {

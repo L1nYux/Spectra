@@ -334,7 +334,7 @@ public sealed partial class MainWindow {
     void AddGeminiCodexSettings(Panel panel) {
         var settings=GeminiRuntime.LoadCodexSettings();
         var content=new StackPanel();
-        CardHeading(content,"Codex 只读审查",null);
+        CardHeading(content,"Codex 审查与改动",null);
         var enabled=new CheckBox{Content="启用 Codex 任务",IsChecked=settings.Enabled,Margin=new Thickness(0,0,0,10)};
         content.Children.Add(enabled);
         var path=new TextBox{Text=settings.Executable??"",FontFamily=MonoFont};
@@ -352,7 +352,12 @@ public sealed partial class MainWindow {
         Action update=()=>{
             var bridge=gemini;
             var state=GeminiRuntime.ReadCodexSnapshot();
-            if(bridge!=null&&bridge.OwnsCodexSnapshot(state))readiness.Text=state.unavailable??"可接收待审批任务。";
+            if(bridge!=null&&bridge.OwnsCodexSnapshot(state)) {
+                string reason=state.unavailable;
+                if(reason=="Sign in to Codex using Spectra's private Codex home.")readiness.Text="等待 Codex 登录。复制登录命令并在 PowerShell 中运行。";
+                else if(reason=="This Codex binary has not passed Spectra's Windows MXC acceptance.")readiness.Text="当前 Codex 版本未通过 Spectra 的 MXC 验收。";
+                else readiness.Text=reason??"可接收待审批任务。每次审查前会验证隔离。";
+            }
             else if(bridge!=null&&bridge.Running)readiness.Text="本机 Codex 任务状态不可用。";
             else readiness.Text="启动 Gemini 桥接后检查本机隔离状态。";
         };
@@ -363,7 +368,14 @@ public sealed partial class MainWindow {
             } catch(Exception error) {feedback.Text=error.Message;feedback.Foreground=Ink(ErrorHex());}
             update();
         });
-        save.HorizontalAlignment=HorizontalAlignment.Left;content.Children.Add(save);
+        var login=GhostBtn("复制登录命令",()=>{
+            try {
+                Clipboard.SetText(GeminiRuntime.CodexLoginCommand());
+                feedback.Text="已复制。请在 PowerShell 中运行，并按浏览器提示登录。";feedback.Foreground=Ink(SuccessHex());
+            } catch(Exception error){feedback.Text=error.Message;feedback.Foreground=Ink(ErrorHex());}
+        });
+        login.Margin=new Thickness(8,0,0,0);
+        var commands=new WrapPanel();commands.Children.Add(save);commands.Children.Add(login);content.Children.Add(commands);
         content.Children.Add(feedback);content.Children.Add(readiness);
         var timer=new DispatcherTimer{Interval=TimeSpan.FromSeconds(1)};
         timer.Tick+=(s,e)=>update();content.Unloaded+=(s,e)=>timer.Stop();

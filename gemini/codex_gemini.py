@@ -59,6 +59,12 @@ class ConfiguredCodex:
             raise LocalUnavailable("Select and save a trusted local codex.exe in Spectra settings.") from None
         if self.isolation is None:
             raise LocalUnavailable(NO_BACKEND)
+        prepare_home = getattr(self.isolation, "prepare_home", None)
+        if prepare_home is not None:
+            try:
+                prepare_home(self.home)
+            except (OSError, ValueError) as error:
+                raise LocalUnavailable("Spectra could not prepare its private Codex home.") from error
         identity = [revision, info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns]
         return LocalCodex(path, digest, self.home, self.isolation, self.create_snapshot), identity
 
@@ -94,13 +100,16 @@ def oauth_owner(principal):
 
 
 class GeminiCodex:
-    def __init__(self, directory, state, instance, current, write_json, isolation=None, on_stop=None):
+    def __init__(self, directory, state, instance, current, write_json, isolation=None, on_stop=None,
+                 *, build_proposal=None, apply_proposal=None):
         self.directory = directory
         self.state = state
         self.instance = instance
         self.current = current
         self.write_json = write_json
         self.on_stop = on_stop
+        self.build_proposal = build_proposal
+        self.apply_proposal = apply_proposal
         self.codex = ConfiguredCodex(directory, isolation, self._review_snapshot)
         self.control = state / ("codex-control-" + instance)
         self.stop = Event()
@@ -128,7 +137,8 @@ class GeminiCodex:
     @asynccontextmanager
     async def lifespan(self):
         try:
-            self.manager = TaskManager(self.directory / "tasks.sqlite3", self.scope, self.codex)
+            self.manager = TaskManager(self.directory / "tasks.sqlite3", self.scope, self.codex,
+                                       build_proposal=self.build_proposal)
         except (OSError, sqlite3.Error, RuntimeError):
             LOG.exception("Could not open the local Codex task database.")
         try:
@@ -153,7 +163,8 @@ class GeminiCodex:
     def call(self, operation, owner, *arguments):
         if self.manager is None or self.stop.is_set():
             return {"status": "local_unavailable", "reason": "The local Codex task manager is unavailable."}
-        if operation != "submit" and not re.fullmatch(r"[a-f0-9]{32}", arguments[0]):
+        submitting = operation in ("submit", "propose_edit")
+        if not submitting and not re.fullmatch(r"[a-f0-9]{32}", arguments[0]):
             raise ValueError("Unknown task.")
         try:
             if operation == "status":
@@ -165,9 +176,11 @@ class GeminiCodex:
             if "reason" in result:
                 result["reason"] = bounded_summary(result["reason"], 384)
             return result
-        except (UnknownTask, ScopeChanged):
-            if operation != "submit":
+        except (UnknownTask, ScopeChanged) as error:
+            if not submitting:
                 raise ValueError("Unknown task.") from None
+            if operation == "propose_edit":
+                return {"status": "project_changed", "reason": bounded_summary(str(error), 384)}
             return {"status": "local_unavailable", "reason": "Select a project with a verifiable local directory."}
         except LocalUnavailable as error:
             return {"status": "local_unavailable", "reason": bounded_summary(str(error), 384)}
@@ -184,7 +197,7 @@ class GeminiCodex:
             return "Select a project with a verifiable local directory."
         return None
 
-    def _publish(self):
+    def _publish(self, proposals=()):
         reviews, queued, tasks = self.manager.desktop_state()
         approvals = []
         for review in reviews:
@@ -195,8 +208,15 @@ class GeminiCodex:
                 "summary": "Codex · " + (bounded_summary(review["title"], 256) or review["job_id"]),
                 "detail": {"title": review["title"], "prompt": review["prompt"], "subject": subject,
                            "issuer": issuer, "client_id": client, "project": scope["project"], "root": scope["root"],
-                           "generation": scope["generation"], "round": review["round"]},
+                           "generation": scope["generation"], "round": review["round"], "change_path": review["change_path"]},
             })
+        for item in proposals:
+            scope = item["scope"]
+            approvals.append({"id": item["approval_id"], "kind": "codex_apply",
+                              "summary": "Codex · " + item["path"],
+                              "detail": {"project": scope["project"], "root": scope["root"], "path": item["path"],
+                                         "title": bounded_summary(item["title"], 256), "diff": item["payload"]["diff"],
+                                         "escaped": item["payload"]["escaped"]}})
         for task in tasks:
             task["title"] = bounded_summary(task["title"], 256)
             task["result"] = bounded_summary(task["result"], 4096)
@@ -210,15 +230,26 @@ class GeminiCodex:
                 LOG.warning("Could not publish the local Codex desktop snapshot.")
         return approvals, queued
 
-    def _decisions(self, approvals):
+    def _decisions(self):
         try:
             decisions = json.loads((self.state / "approval-decisions.json").read_text(encoding="utf-8-sig"))
         except FileNotFoundError:
-            return
-        pending = {item["id"] for item in approvals}
+            return {}
+        result = {}
         for decision in decisions:
-            if decision.get("id") in pending and type(decision.get("approved")) is bool:
-                self.manager.decide(decision["id"], decision["approved"])
+            if type(decision.get("approved")) is bool:
+                result.setdefault(decision["id"], decision["approved"])
+        return result
+
+    def _process_proposals(self, decisions):
+        pending = []
+        for item in self.manager.edit_proposals():
+            result = self.apply_proposal(item, decisions.get(item["approval_id"]))
+            if result is None:
+                pending.append(item)
+            else:
+                self.manager.settle_proposal(item, result)
+        return pending
 
     def _cancellations(self):
         for path in self.control.glob("cancel-*.json"):
@@ -230,9 +261,12 @@ class GeminiCodex:
                     pass
                 path.unlink(missing_ok=True)
 
-    def _execute(self, job_id, number):
+    def _execute(self, queued):
         try:
-            self.manager.run_approved(job_id, number)
+            if self.manager.cleanup_pending:
+                self.manager.retry_cleanup()
+            elif queued:
+                self.manager.run_approved(*queued[0])
         except Exception:
             LOG.exception("Local Codex worker failed.")
 
@@ -249,10 +283,13 @@ class GeminiCodex:
                     return
                 if self.manager is not None:
                     self._cancellations()
-                    approvals, queued = self._publish()
-                    self._decisions(approvals)
-                    if queued and (self.worker is None or not self.worker.is_alive()):
-                        self.worker = Thread(target=self._execute, args=queued[0], name="spectra-codex-turn", daemon=True)
+                    decisions = self._decisions()
+                    approvals, queued = self._publish(self._process_proposals(decisions))
+                    for item in approvals:
+                        if item["kind"] == "codex_turn" and item["id"] in decisions:
+                            self.manager.decide(item["id"], decisions[item["id"]])
+                    if (queued or self.manager.cleanup_pending) and (self.worker is None or not self.worker.is_alive()):
+                        self.worker = Thread(target=self._execute, args=(queued,), name="spectra-codex-turn", daemon=True)
                         self.worker.start()
             except (OSError, sqlite3.Error, ValueError, TypeError, AttributeError):
                 LOG.warning("Could not refresh the local Codex desktop state.")

@@ -27,6 +27,12 @@ public sealed partial class MainWindow {
             string info=String.Join(" · ",new[]{item.Input.Model,ContextManager.Excerpt(files,120)}.Where(value=>!String.IsNullOrWhiteSpace(value)));
             if(info.Length>0){var details=Label(info,12,TextSecondaryHex());details.Margin=new Thickness(0,3,0,0);content.Children.Add(details);}
             var error=Label(ContextManager.Excerpt(item.Error,260),12,WarnHex());error.Margin=new Thickness(0,4,0,0);content.Children.Add(error);
+            AddRetryText(content,"已收到的回复",item.Input.Answer);
+            AddRetryText(content,"已收到的思考内容",item.Input.Reasoning);
+            if(item.Request.ToolEffectsPossible)
+                content.Children.Add(Label("这轮已获批的工具可能已修改文件、启动命令或变更外部状态。重试会重新生成，可能再次请求执行这些操作。",12,WarnHex()));
+            var checkpoint=DiskPersistence?CheckpointManager.Find(w,chat,item.Input.Id):null;
+            if(item.ChangedFiles||checkpoint!=null)content.Children.Add(Label("这轮已有文件改动。请先查看聊天区下方的检查点。",12,WarnHex()));
             var actions=new WrapPanel{Margin=new Thickness(0,7,0,0)};content.Children.Add(actions);
             bool ready=pendingChat==null&&item.Request.ProjectId==chat.ProjectId;
             var retry=ChipBtn("重试",()=>RetryWithOriginalModel(item));retry.IsEnabled=ready;
@@ -34,11 +40,16 @@ public sealed partial class MainWindow {
             var returnToDraft=GhostBtn("加入草稿",()=>ReturnRetryToDraft(chat,item));returnToDraft.IsEnabled=ready;
             foreach(var button in new[]{retry,change,returnToDraft}){button.Margin=new Thickness(0,0,7,0);actions.Children.Add(button);}
             if(item.Request.ProjectId!=chat.ProjectId)content.Children.Add(Label("切回原项目后可继续处理。",12,TextSecondaryHex()));
-            var checkpoint=DiskPersistence?CheckpointManager.Find(w,chat,item.Input.Id):null;
-            if(item.ChangedFiles||checkpoint!=null)content.Children.Add(Label("这轮已有文件改动。请先查看聊天区下方的检查点。",12,WarnHex()));
             section.Children.Add(Card(content,11,8));
         }
         host.Children.Add(section);
+    }
+
+    void AddRetryText(Panel content,string title,string text) {
+        if(String.IsNullOrEmpty(text))return;
+        var preview=new TextBox{IsReadOnly=true,Text=text,Style=StyleRes("MessageTextBox"),TextWrapping=TextWrapping.Wrap,
+            VerticalScrollBarVisibility=ScrollBarVisibility.Auto,MaxHeight=240};
+        content.Children.Add(new Expander{Header=title,Content=preview,Margin=new Thickness(0,4,0,0)});
     }
 
     void RetryWithOriginalModel(RetryItem item) {

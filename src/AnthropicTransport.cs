@@ -13,24 +13,28 @@ namespace L1nyux {
 public sealed class AnthropicTransport : IModelTransport {
     readonly ProviderPreset preset;
     readonly HttpClient client;
+    readonly OnlineTimeouts limits;
+    readonly Action<int> diagnosticHeaders;
 
-    public AnthropicTransport(ProviderPreset provider,HttpClient httpClient=null) {
+    public AnthropicTransport(ProviderPreset provider,HttpClient httpClient=null) : this(provider,httpClient,OnlineTimeouts.Default) {}
+    internal AnthropicTransport(ProviderPreset provider,HttpClient httpClient,OnlineTimeouts limits) : this(provider,httpClient,limits,null) {}
+    internal AnthropicTransport(ProviderPreset provider,HttpClient httpClient,OnlineTimeouts limits,Action<int> diagnosticHeaders) {
         if(provider==null)throw new ArgumentNullException("provider");
         preset=Store.Json().Deserialize<ProviderPreset>(Store.Json().Serialize(provider));
         preset.Protocol="anthropic";
         client=httpClient??Engine.ClientFor(preset.UseSystemProxy);
+        this.limits=limits;
+        this.diagnosticHeaders=diagnosticHeaders;
     }
 
     public async Task<TransportResult> StreamAsync(ChatRequest req,Action<StreamEvent> onEvent,CancellationToken token) {
         token.ThrowIfCancellationRequested();
         var body=BuildRequest(req);
         var watch=Stopwatch.StartNew();
-        using(var response=await OpenAiCompatTransport.Connect(preset,client,"messages",Store.Json().Serialize(body),
-            req.Messages.Any(m=>m.Media!=null&&m.Media.Count>0),token).ConfigureAwait(false))
-        using(token.Register(response.Dispose))
-        using(var reader=new StreamReader(await response.Content.ReadAsStreamAsync().ConfigureAwait(false),Encoding.UTF8)) {
-            return await ReadMessages(reader,Engine.Context(req.Messages.ToList()),onEvent,token,watch).ConfigureAwait(false);
-        }
+        int context=Engine.Context(req.Messages.ToList());
+        var response=await OpenAiCompatTransport.Connect(preset,client,"messages",Store.Json().Serialize(body),
+            req.Messages.Any(m=>m.Media!=null&&m.Media.Count>0),token,limits,diagnosticHeaders).ConfigureAwait(false);
+        return await OnlineStreamDeadline.ReadResponse(response,limits,token,(reader,deadline)=>ReadMessages(reader,context,onEvent,deadline,watch)).ConfigureAwait(false);
     }
 
     internal Map BuildRequest(ChatRequest req) {
@@ -126,16 +130,16 @@ public sealed class AnthropicTransport : IModelTransport {
         }
     }
 
-    internal static async Task<TransportResult> ReadMessages(TextReader reader,int context,Action<StreamEvent> onEvent,CancellationToken token,Stopwatch watch=null) {
-        watch=watch??Stopwatch.StartNew();
+    static async Task<TransportResult> ReadMessages(TextReader reader,int context,Action<StreamEvent> onEvent,OnlineStreamDeadline deadline,Stopwatch watch) {
         var blocks=new SortedDictionary<int,Block>();var result=new TransportResult();
         var data=new StringBuilder();var answer=new StringBuilder();var reasoning=new StringBuilder();
         long first=-1,input=-1,created=0,read=0;
         bool done=false;
         Action<StreamEvent> emit=e=>{if(onEvent!=null)onEvent(e);};
+        Action progress=()=>{deadline.Progress();if(first<0)first=watch.ElapsedMilliseconds;};
         Action<string,bool> text=(value,thought)=>{
             if(value.Length==0)return;
-            if(first<0)first=watch.ElapsedMilliseconds;
+            progress();
             (thought?reasoning:answer).Append(value);
             emit(new StreamEvent{Kind=thought?StreamEventKind.ReasoningDelta:StreamEventKind.ContentDelta,Text=value});
         };
@@ -150,24 +154,27 @@ public sealed class AnthropicTransport : IModelTransport {
             emit(new StreamEvent{Kind=StreamEventKind.Usage,PromptTokens=result.Usage.PromptTokens,CompletionTokens=result.Usage.CompletionTokens,CachedTokens=read});
         };
         Action<string> dispatch=payload=>{
+            deadline.Check();
             var frame=Store.Json().Deserialize<Map>(payload);
             switch(OpenAiCompatTransport.Str(frame,"type")) {
                 case "message_start": usage(OpenAiCompatTransport.Obj(OpenAiCompatTransport.Obj(frame,"message"),"usage"));break;
                 case "message_delta":
-                    result.FinishReason=OpenAiCompatTransport.Str(OpenAiCompatTransport.Obj(frame,"delta"),"stop_reason");
+                    string stop=OpenAiCompatTransport.Str(OpenAiCompatTransport.Obj(frame,"delta"),"stop_reason");
+                    if(stop.Length>0&&stop!=result.FinishReason){deadline.Progress(false);result.FinishReason=stop;}
                     usage(OpenAiCompatTransport.Obj(frame,"usage"));break;
                 case "content_block_start":
                 case "content_block_delta":
                 case "content_block_stop":
-                    ReadBlock(frame,blocks,text,emit,()=>{if(first<0)first=watch.ElapsedMilliseconds;});break;
+                    ReadBlock(frame,blocks,text,emit,progress,deadline);break;
                 case "message_stop": done=true;break;
                 case "error":
                     string errorMessage=Diagnostics.SafeText(OpenAiCompatTransport.Str(OpenAiCompatTransport.Obj(frame,"error"),"message"));
-                    throw new InvalidOperationException(String.IsNullOrWhiteSpace(errorMessage)?"Anthropic 在生成过程中报告错误。":"Anthropic 在生成过程中报告错误："+errorMessage);
+                    throw new InvalidOperationException(
+                        String.IsNullOrWhiteSpace(errorMessage)?"Anthropic 在生成过程中报告错误。":"Anthropic 在生成过程中报告错误："+errorMessage);
             }
         };
         string line;
-        while(!done&&(line=await OpenAiCompatTransport.ReadLine(reader,token).ConfigureAwait(false))!=null) {
+        while(!done&&(line=await deadline.ReadLine(reader).ConfigureAwait(false))!=null) {
             if(line.StartsWith("data:",StringComparison.Ordinal)) {
                 if(data.Length>0)data.Append('\n');
                 data.Append(line.Substring(line.Length>5&&line[5]==' '?6:5));
@@ -177,8 +184,9 @@ public sealed class AnthropicTransport : IModelTransport {
             dispatch(data.ToString());data.Clear();
         }
         if(!done&&data.Length>0)dispatch(data.ToString());
-        token.ThrowIfCancellationRequested();
-        if(!done||blocks.Values.Any(b=>!b.Closed))throw new IOException("Anthropic 回复流提前断开。草稿已保留，可以重试。");
+        deadline.Check();
+        if(!done||blocks.Values.Any(b=>!b.Closed))
+            throw new OnlineStreamException(OnlineFailure.StreamInterrupted,"Anthropic 回复流提前断开，回复未完整结束。");
         var retained=new List<object>();
         foreach(var pair in blocks) {
             var block=pair.Value;
@@ -210,7 +218,8 @@ public sealed class AnthropicTransport : IModelTransport {
         return result;
     }
 
-    static void ReadBlock(Map frame,SortedDictionary<int,Block> blocks,Action<string,bool> text,Action<StreamEvent> emit,Action markFirst) {
+    static void ReadBlock(Map frame,SortedDictionary<int,Block> blocks,Action<string,bool> text,Action<StreamEvent> emit,
+        Action progress,OnlineStreamDeadline deadline) {
         int index;
         if(!Int32.TryParse(OpenAiCompatTransport.Str(frame,"index"),out index)||index<0)
             throw new InvalidDataException("Anthropic 内容块索引无效。");
@@ -221,22 +230,26 @@ public sealed class AnthropicTransport : IModelTransport {
             if(fields==null||blocks.ContainsKey(index))throw new InvalidDataException("Anthropic 内容块无效。");
             block=new Block(fields);blocks.Add(index,block);
             if(block.Type=="text"||block.Type=="thinking")text(block.Text.ToString(),block.Type=="thinking");
+            if(block.Type=="redacted_thinking"&&OpenAiCompatTransport.Str(fields,"data").Length>0)deadline.Progress();
             if(block.Type=="tool_use") {
-                markFirst();emit(new StreamEvent{Kind=StreamEventKind.ToolCallDelta,ToolCallIndex=index,
+                progress();emit(new StreamEvent{Kind=StreamEventKind.ToolCallDelta,ToolCallIndex=index,
                     ToolCallId=OpenAiCompatTransport.Str(fields,"id"),ToolName=OpenAiCompatTransport.Str(fields,"name")});
             }
             return;
         }
         if(!blocks.TryGetValue(index,out block)||block.Closed)throw new InvalidDataException("Anthropic 内容块顺序无效。");
-        if(type=="content_block_stop") {block.Closed=true;return;}
+        if(type=="content_block_stop") {block.Closed=true;deadline.Progress(false);return;}
         var delta=OpenAiCompatTransport.Obj(frame,"delta");
         string value;
         switch(OpenAiCompatTransport.Str(delta,"type")) {
             case "text_delta": value=OpenAiCompatTransport.Str(delta,"text");block.Text.Append(value);text(value,false);break;
             case "thinking_delta": value=OpenAiCompatTransport.Str(delta,"thinking");block.Text.Append(value);text(value,true);break;
-            case "signature_delta": block.Signature.Append(OpenAiCompatTransport.Str(delta,"signature"));break;
+            case "signature_delta":
+                value=OpenAiCompatTransport.Str(delta,"signature");block.Signature.Append(value);
+                if(value.Length>0)deadline.Progress(false);break;
             case "input_json_delta":
                 value=OpenAiCompatTransport.Str(delta,"partial_json");block.Arguments.Append(value);
+                if(value.Length>0)progress();
                 emit(new StreamEvent{Kind=StreamEventKind.ToolCallDelta,ToolCallIndex=index,ToolArgsDelta=value});break;
         }
     }

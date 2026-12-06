@@ -89,10 +89,7 @@ public sealed partial class MainWindow {
                         if(choose&&choices.Length>0)ShowPalette("选择 API 模型","搜索模型名称",choices.Select(id=>
                             new PaletteItem(id,"",()=>model.Text=id)).ToList());
                     } else {
-                        // Probe the selected model with a bounded one-message request.
-                        config.AnthropicThinking="";config.ReasoningEffort="";config.OmitTemperature=true;config.CachePrompt=false;
-                        IModelTransport transport=config.Protocol=="anthropic"?(IModelTransport)new AnthropicTransport(config):new OpenAiCompatTransport(config);
-                        var result=await transport.StreamAsync(new ChatRequest{MaxTokens=32,Messages=new[]{new Message{role="user",content="Reply with OK."}}},null,cancel.Token);
+                        var result=await OnlineProviders.ProbeText(config,cancel.Token);
                         bool verified=!String.IsNullOrWhiteSpace(result.Answer)&&capabilityOptions.Verify(config);
                         status.Text="连接成功 · "+config.Model+(verified?" · 文本已验证，保存后保留":"");
                     }

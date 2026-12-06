@@ -17,12 +17,14 @@ internal sealed class LocalContextLimitException : InvalidOperationException {
 public static class LocalRuntime {
     const string workerName="l1nyux-local.exe";
     static readonly object gate=new object();
+    static readonly object extractionGate=new object();
     static readonly SemaphoreSlim requests=new SemaphoreSlim(1,1);
     static Process worker;
     static string loadedPath;
     static int loadedGpuLayers;
     static DiagnosticTail stderr;
     static bool workerFailed;
+    internal static event Action<string> WorkerStderr;
 
     public static string BuildBackend {get{
 #if L1NYUX_VULKAN
@@ -88,6 +90,9 @@ public static class LocalRuntime {
     }
 
     static string RuntimeFile() {
+        lock(extractionGate) return ExtractRuntime();
+    }
+    static string ExtractRuntime() {
         using(var payload=Assembly.GetExecutingAssembly().GetManifestResourceStream(workerName))
         using(var sha=SHA256.Create()) {
             if(payload==null) throw new InvalidOperationException("安装包缺少本地推理组件。");
@@ -136,13 +141,11 @@ public static class LocalRuntime {
             }
             Close();
             var exe=RuntimeFile();
-            var start=new ProcessStartInfo(exe) {
-                UseShellExecute=false,CreateNoWindow=true,WindowStyle=ProcessWindowStyle.Hidden,
-                WorkingDirectory=Path.GetDirectoryName(exe),
-                RedirectStandardInput=true,RedirectStandardOutput=true,RedirectStandardError=true
-            };
-            var process=new Process {StartInfo=start};
-            var diagnostics=new DiagnosticTail();
+            var process=NewWorker(exe);
+            var diagnostics=new DiagnosticTail(line=>{
+                var listener=WorkerStderr;
+                if(listener!=null)listener(line);
+            });
             process.ErrorDataReceived+=(s,e)=>diagnostics.Record("local.engine",e.Data);
             try {
                 ProcessGuard.Start(process);
@@ -153,6 +156,59 @@ public static class LocalRuntime {
                 try {Terminate(process);}
                 finally {process.Dispose();}
                 throw;
+            }
+        }
+    }
+
+    static Process NewWorker(string exe) {
+        return new Process {StartInfo=new ProcessStartInfo(exe) {
+                UseShellExecute=false,CreateNoWindow=true,WindowStyle=ProcessWindowStyle.Hidden,
+                WorkingDirectory=Path.GetDirectoryName(exe),
+                RedirectStandardInput=true,RedirectStandardOutput=true,RedirectStandardError=true
+            }};
+    }
+
+    internal static void Diagnose(string modelPath,ConnectionDiagnosticReport report,CancellationToken token) {
+        report.Begin(0,token);
+        try {
+            ValidateModel(modelPath);
+            report.Pass(0,"GGUF 元数据可读取。",modelPath);
+        } catch(Exception error) {
+            if(!(error is IOException||error is ArgumentException||error is InvalidOperationException||error is UnauthorizedAccessException))throw;
+            report.Fail(0,String.IsNullOrWhiteSpace(modelPath)?"尚未选择 GGUF。":"无法读取所选 GGUF，或模型格式不受支持。",modelPath);
+        }
+        report.Begin(1,token);
+        string exe=RuntimeFile();
+        report.Pass(1,"内嵌运行时已解包并通过完整性检查（"+BuildBackend+"）。");
+
+        report.Begin(2,token);
+        using(var process=NewWorker(exe))
+        using(var timeout=CancellationTokenSource.CreateLinkedTokenSource(token)) {
+            ProcessGuard.Start(process);
+            try {
+                process.BeginErrorReadLine();
+                report.Pass(2,"独立诊断进程已启动。");
+                report.Begin(3,token);
+                timeout.CancelAfter(TimeSpan.FromSeconds(8));
+                using(timeout.Token.Register(()=>Terminate(process))) {
+                    var payload=Encoding.UTF8.GetBytes("{\"op\":\"ping\",\"version\":1}\n");
+                    try {
+                        var input=process.StandardInput.BaseStream;
+                        input.Write(payload,0,payload.Length);input.Flush();
+                        char type;
+                        byte[] result=LocalResponse.ReadFrame(new BinaryReader(process.StandardOutput.BaseStream),out type);
+                        token.ThrowIfCancellationRequested();
+                        if(type=='H'&&Encoding.UTF8.GetString(result)=="spectra-local/1")
+                            report.Pass(3,"收到协议版本 1 的握手响应。此探测未加载模型。");
+                        else report.Fail(3,"运行时返回了意外的握手响应。");
+                    } catch(IOException) {
+                        token.ThrowIfCancellationRequested();
+                        report.Fail(3,timeout.IsCancellationRequested?"等待握手响应超时。":"诊断管道已关闭，或运行时提前退出。");
+                    }
+                }
+            } finally {
+                Terminate(process);
+                process.WaitForExit(3000);
             }
         }
     }

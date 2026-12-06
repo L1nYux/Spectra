@@ -64,9 +64,10 @@ public static class Engine {
         var bytes=new byte[4096];
         int count=0;
         try {
-            using(var stream=await content.ReadAsStreamAsync().ConfigureAwait(false)) {
+            using(var stream=await OnlineStreamDeadline.WaitAsync(content.ReadAsStreamAsync(),token,late=>late.Dispose()).ConfigureAwait(false)) {
                 while(count<bytes.Length) {
-                    int read=await stream.ReadAsync(bytes,count,bytes.Length-count,token).ConfigureAwait(false);
+                    token.ThrowIfCancellationRequested();
+                    int read=await OnlineStreamDeadline.WaitAsync(stream.ReadAsync(bytes,count,bytes.Length-count,token),token).ConfigureAwait(false);
                     if(read==0) break;
                     count+=read;
                 }

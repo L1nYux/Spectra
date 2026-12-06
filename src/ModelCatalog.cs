@@ -65,7 +65,10 @@ public static class ModelCatalog {
             if(!LocalRuntime.IsLocalPath(dir))continue;
             foreach(var file in Files(dir,"*.gguf",2).Take(500))results.Add(Entry(file,Path.GetFileNameWithoutExtension(file)));
         }
-        var caches=new[]{Environment.GetEnvironmentVariable("OLLAMA_MODELS"),Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),".ollama","models")};
+        string cacheOverride=Environment.GetEnvironmentVariable("SPECTRA_OLLAMA_MODELS");
+        var caches=String.IsNullOrWhiteSpace(cacheOverride)
+            ? new[]{Environment.GetEnvironmentVariable("OLLAMA_MODELS"),Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),".ollama","models")}
+            : new[]{cacheOverride};
         foreach(var cache in caches.Where(LocalRuntime.IsLocalPath).Distinct(StringComparer.OrdinalIgnoreCase)) {
             var manifests=Path.Combine(cache,"manifests");
             foreach(var manifest in Files(manifests,"*",4,true).Take(500))results.Add(FromManifest(manifest,manifests,Path.Combine(cache,"blobs")));

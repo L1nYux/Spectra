@@ -1,22 +1,29 @@
 ﻿param(
     [ValidateSet('cpu','vulkan','cuda')][string]$Backend = 'cpu',
-    [int]$Jobs = 6
+    [int]$Jobs = 6,
+    [string]$OutputDirectory = (Join-Path $PSScriptRoot 'release'),
+    [string]$GeminiRuntimePath = (Join-Path $PSScriptRoot '.build/gemini-runtime.zip')
 )
 $ErrorActionPreference = 'Stop'
 
 $root = $PSScriptRoot
-$buildDir = Join-Path $root '.build/package'
+$Backend = $Backend.ToLowerInvariant()
+$commit = & git -C $root rev-parse --verify HEAD
+if ($LASTEXITCODE -ne 0) { throw 'Cannot determine the Spectra source commit.' }
+$sourceChanges = @(& git -C $root status --porcelain=v1 --untracked-files=all)
+if ($LASTEXITCODE -ne 0) { throw 'Cannot determine the Spectra worktree status.' }
+$buildDir = Join-Path $root ".build/package/$Backend"
 [void](New-Item -ItemType Directory -Path $buildDir -Force)
 $exe = Join-Path $buildDir 'Spectra.exe'
 $buildScript = Join-Path $root 'build.ps1'
 
 Write-Host '[1/3] Building Spectra.exe ...'
-& $buildScript -Backend $Backend -Jobs $Jobs -OutputPath $exe
+& $buildScript -Backend $Backend -Jobs $Jobs -OutputPath $exe -GeminiRuntimePath $GeminiRuntimePath
 if ($LASTEXITCODE -ne 0 -or !(Test-Path -LiteralPath $exe)) {
     throw 'Spectra.exe build failed.'
 }
 
-$releaseRoot = Join-Path $root 'release'
+$releaseRoot = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutputDirectory)
 $stageDir = Join-Path $releaseRoot 'Spectra-win-x64'
 $zipPath = Join-Path $releaseRoot 'Spectra-win-x64.zip'
 
@@ -27,6 +34,9 @@ if (![IO.Path]::GetFullPath($stageDir).StartsWith($resolvedReleaseRoot, [StringC
     throw 'Release outputs must stay inside the repository release directory.'
 }
 if (Test-Path -LiteralPath $stageDir) {
+    if ((Get-Item -LiteralPath $stageDir).Attributes -band [IO.FileAttributes]::ReparsePoint) {
+        throw 'The staging folder must be an ordinary directory.'
+    }
     Remove-Item -LiteralPath $stageDir -Recurse -Force
 }
 if (Test-Path -LiteralPath $zipPath) {
@@ -48,7 +58,7 @@ $modelsTip = @"
 把任意下载好的 .gguf 模型文件放到这个文件夹里，
 打开 Spectra → 「本地模式」→「模型设置」即可自动发现并选用。
 
-支持与 Ollama 模型缓存自动发现（如电脑已安装 Ollama 并下载过模型，无需重复拷贝）。
+如本机已有 Ollama 磁盘缓存，Spectra 也会读取其中的兼容 GGUF，无需启动 Ollama。
 "@
 [IO.File]::WriteAllText((Join-Path $modelsDir '把GGUF模型放这里即可自动识别.txt'), $modelsTip, (New-Object System.Text.UTF8Encoding($true)))
 
@@ -77,8 +87,9 @@ Spectra · 光谱工作台  快速上手指南
 
 3. 三种模式怎么选？
    [本地模式] 翡翠绿
-     - 完全离线免费！把 .gguf 模型放到 models\ 文件夹（或复用本机 Ollama 模型）
+     - 把 .gguf 模型放到 models\ 文件夹，也可复用 Ollama 磁盘缓存中的兼容 GGUF
      - 打开「模型设置」点选模型即可聊天，支持 KV 缓存复用与工具调用
+     - 内置 llama.cpp 引擎，无需 Ollama 程序、后台服务或 HTTP API
 
    [联网模式] 钴蓝色
      - 支持 OpenAI 兼容接口（DeepSeek / OpenAI / 中转站等）与 Anthropic Messages (Claude)
@@ -97,9 +108,9 @@ Spectra · 光谱工作台  快速上手指南
 
 更多图文功能介绍请查看同目录下的 README.md。
 
-v1.1.0 新增 ComfyUI 连接与 Codex 只读审查实验接入。
+v1.1.0 新增 ComfyUI 连接与 Codex 任务实验接入，支持只读审查和审批后应用单文件改动。
 ComfyUI 用法见 docs/comfyui.md。
-Codex 正式执行仍待 Windows 隔离后端就绪，请查看控制台提示及 docs/codex-integration-architecture.md。
+Codex 实验功能需要支持 MXC 的 Windows 11、经过验收的 Codex 版本和 Spectra 私有登录。请查看控制台提示及 docs/codex-integration-architecture.md。
 "@
 [IO.File]::WriteAllText((Join-Path $stageDir '快速开始.txt'), $quickStart, (New-Object System.Text.UTF8Encoding($true)))
 
@@ -108,11 +119,26 @@ $ProgressPreference = 'SilentlyContinue'
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 [IO.Compression.ZipFile]::CreateFromDirectory($stageDir, $zipPath, [IO.Compression.CompressionLevel]::Optimal, $true)
 
-$exeHash = (Get-FileHash -LiteralPath (Join-Path $stageDir 'Spectra.exe') -Algorithm SHA256).Hash
-$zipHash = (Get-FileHash -LiteralPath $zipPath -Algorithm SHA256).Hash
+$exeHash = (Get-FileHash -LiteralPath (Join-Path $stageDir 'Spectra.exe') -Algorithm SHA256).Hash.ToLowerInvariant()
+$zipHash = (Get-FileHash -LiteralPath $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
 $zipInfo = Get-Item -LiteralPath $zipPath
 $exeInfo = Get-Item -LiteralPath (Join-Path $stageDir 'Spectra.exe')
 $jbCount = (Get-ChildItem -LiteralPath (Join-Path $stageDir 'jailbreak') -Filter 'AGENT.md' -Recurse).Count
+$manifest = [ordered]@{
+    schemaVersion = 1
+    sourceCommit = $commit
+    worktreeDirty = $sourceChanges.Count -gt 0
+    worktreeStatus = $sourceChanges
+    backend = $Backend
+    createdAtUtc = [DateTimeOffset]::UtcNow.ToString('o')
+    zip = [ordered]@{ path = $zipInfo.Name; sha256 = $zipHash; bytes = $zipInfo.Length }
+    exe = [ordered]@{ path = 'Spectra-win-x64/Spectra.exe'; sha256 = $exeHash; bytes = $exeInfo.Length }
+}
+$utf8 = New-Object System.Text.UTF8Encoding($false)
+[IO.File]::WriteAllLines((Join-Path $releaseRoot 'SHA256SUMS.txt'), @(
+    "$zipHash  $($manifest.zip.path)", "$exeHash  $($manifest.exe.path)"
+), $utf8)
+[IO.File]::WriteAllText((Join-Path $releaseRoot 'build-manifest.json'), ($manifest | ConvertTo-Json -Depth 5), $utf8)
 
 Write-Host ""
 Write-Host "Packaged successfully:"
@@ -120,4 +146,5 @@ Write-Host "  Folder : $stageDir"
 Write-Host "  Archive: $($zipInfo.FullName) ($([Math]::Round($zipInfo.Length / 1MB, 2)) MB)"
 Write-Host "  EXE    : $($exeInfo.Length) bytes | SHA256: $exeHash"
 Write-Host "  ZIP    : $($zipInfo.Length) bytes | SHA256: $zipHash"
+Write-Host "  Source : $commit | dirty=$($manifest.worktreeDirty) | $Backend"
 Write-Host "  Profiles: $jbCount AGENT.md files included under jailbreak\"

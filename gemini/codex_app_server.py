@@ -110,7 +110,7 @@ class LocalCodex:
 
     def fingerprint(self, scope):
         launch = self._launch(scope)
-        isolation = self.isolation.fingerprint(scope, launch)
+        isolation = self.isolation.fingerprint(scope, {**launch, "sha256": self.sha256.lower()})
         if not isinstance(isolation, str) or not isolation or len(isolation) > 256:
             raise LocalUnavailable("The local Codex boundary could not be verified.")
         return json.dumps([launch["executable"], self.sha256.lower(), launch["cwd"], "review-copy-v1", isolation])

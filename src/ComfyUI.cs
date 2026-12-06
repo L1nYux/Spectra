@@ -39,7 +39,13 @@ public sealed class ComfyConfig {
 
 public sealed class ComfyToolProvider : IToolProvider {
     readonly ComfyConfig config;
-    public ComfyToolProvider(ComfyConfig config){this.config=Store.Json().Deserialize<ComfyConfig>(Store.Json().Serialize(config));this.config.Url=ComfyConfig.ValidateUrl(this.config.Url);}
+    readonly string expectedProjectIdentity;
+    public ComfyToolProvider(ComfyConfig config):this(config,null) {}
+    internal ComfyToolProvider(ComfyConfig config,string expectedProjectIdentity) {
+        this.config=Store.Json().Deserialize<ComfyConfig>(Store.Json().Serialize(config));
+        this.config.Url=ComfyConfig.ValidateUrl(this.config.Url);
+        this.expectedProjectIdentity=expectedProjectIdentity;
+    }
     public IEnumerable<ToolSpec> ListTools() {
         using(var stream=Assembly.GetExecutingAssembly().GetManifestResourceStream("ComfyTools.json"))
         using(var reader=new StreamReader(stream)) {
@@ -74,8 +80,38 @@ public sealed class ComfyToolProvider : IToolProvider {
             readPath=WorkspaceToolProvider.Resolve(context.Project,WorkspaceToolProvider.Arg(args,"path"));
         if(action=="download") {
             savePath=WorkspaceToolProvider.Resolve(context.Project,WorkspaceToolProvider.Arg(args,"destination"),true);
+            if(expectedProjectIdentity!=null&&ComfyTaskStore.ProjectIdentity(context.Project.Path)!=expectedProjectIdentity)
+                throw new IOException("保存目标的项目目录已变更。");
             if(File.Exists(savePath)||!Directory.Exists(Path.GetDirectoryName(savePath)))throw new IOException("下载目标须为已有项目目录中的新文件。");
         }
+        object track=null;
+        if(request.Name=="comfyui_control"&&(action=="run"||action=="cancel")) {
+            Store.CheckStoragePath(action=="run"?ComfyTaskStore.Submissions:ComfyTaskStore.Cancellations);
+            track=new {directory=ComfyTaskStore.Submissions,Source=context.Mode==Space.Local?"Local":"API",
+                ProjectId=context.Project==null?null:context.Project.Id,ProjectName=context.Project==null?null:context.Project.Name,
+                ProjectPath=context.Project==null?null:context.Project.Path,
+                ProjectIdentity=action=="run"&&context.Project!=null?ComfyTaskStore.ProjectIdentity(context.Project.Path):null,context.ChatId};
+        }
+        var response=await InvokeAsync(new {url=config.Url,tool=request.Name,arguments=args,read_path=readPath,save_path=savePath,
+            project_root=context.Project==null?null:context.Project.Path,project_identity=expectedProjectIdentity,source_hash=sourceHash,track},token).ConfigureAwait(false);
+        object error;
+        if(response.TryGetValue("error",out error))return new ToolCallResult {IsError=true,Content=Convert.ToString(error)};
+        var value=response["result"] as Map;
+        string state=value==null?null:WorkspaceToolProvider.Arg(value,"status");
+        var result=new ToolCallResult {Content=Store.Json().Serialize(response["result"]),IsError=state=="failed"||state=="error"||state=="confirmation"};
+        if(savePath!=null)result.ModifiedPaths.Add(WorkspaceToolProvider.Arg(args,"destination"));
+        return result;
+    }
+    internal async Task<T> TaskQueryAsync<T>(string tool,object arguments,CancellationToken token) {
+        var response=await InvokeAsync(new {url=config.Url,tool,arguments},token,tool=="task_preview"?12*1024*1024:2*1024*1024).ConfigureAwait(false);
+        object error,offline;
+        if(response.TryGetValue("error",out error)) {
+            if(response.TryGetValue("connection_unavailable",out offline)&&Equals(offline,true))throw new ComfyConnectionException(Convert.ToString(error));
+            throw new InvalidDataException(Convert.ToString(error));
+        }
+        return Store.Json().ConvertToType<T>(response["result"]);
+    }
+    static async Task<Map> InvokeAsync(object request,CancellationToken token,int maximum=2*1024*1024) {
         string runtime=await Task.Run(()=>GeminiRuntime.ExpandRuntime(),token).ConfigureAwait(false);
         token.ThrowIfCancellationRequested();
         var info=new ProcessStartInfo(Path.Combine(runtime,"python.exe"),"-I -B -u comfy_bridge.py") {
@@ -87,21 +123,17 @@ public sealed class ComfyToolProvider : IToolProvider {
             timeout.CancelAfter(TimeSpan.FromSeconds(35));ProcessGuard.Start(proc);
             using(timeout.Token.Register(()=>{try{if(!proc.HasExited)proc.Kill();}catch(InvalidOperationException){}catch(System.ComponentModel.Win32Exception){}})) {
                 var errors=ReadBounded(proc.StandardError,timeout.Token,16384);
-                var output=ReadBounded(proc.StandardOutput,timeout.Token,2*1024*1024);
-                var body=Encoding.UTF8.GetBytes(Store.Json().Serialize(new {url=config.Url,tool=request.Name,arguments=args,read_path=readPath,save_path=savePath,
-                    project_root=context.Project==null?null:context.Project.Path,source_hash=sourceHash}));
+                var output=ReadBounded(proc.StandardOutput,timeout.Token,maximum);
+                var body=Encoding.UTF8.GetBytes(Store.Json().Serialize(request));
                 try {
                     await proc.StandardInput.BaseStream.WriteAsync(body,0,body.Length,timeout.Token).ConfigureAwait(false);proc.StandardInput.Close();
                     string json=await output.ConfigureAwait(false);await errors.ConfigureAwait(false);timeout.Token.ThrowIfCancellationRequested();
-                    var response=Store.Json().Deserialize<Map>(json);object error;
+                    var response=Store.Json().Deserialize<Map>(json);
                     if(response==null)throw new IOException("ComfyUI 适配器未返回结果。");
-                    if(response.TryGetValue("error",out error))return new ToolCallResult {IsError=true,Content=Convert.ToString(error)};
-                    var result=new ToolCallResult {Content=Store.Json().Serialize(response["result"])};
-                    if(savePath!=null)result.ModifiedPaths.Add(WorkspaceToolProvider.Arg(args,"destination"));
-                    return result;
+                    return response;
                 } catch(Exception) {
                     token.ThrowIfCancellationRequested();
-                    if(timeout.IsCancellationRequested)throw new IOException("ComfyUI 请求超时。若刚提交任务，请先查队列/历史，避免重复生成。");throw;
+                    if(timeout.IsCancellationRequested)throw new ComfyConnectionException("ComfyUI 请求超时。若刚提交任务，请在任务中心查询队列或历史，避免重复生成。");throw;
                 } finally {
                     try{if(!proc.HasExited)proc.Kill();}catch(InvalidOperationException){}catch(System.ComponentModel.Win32Exception){}
                 }
@@ -113,6 +145,10 @@ public sealed class ComfyToolProvider : IToolProvider {
         while((n=await reader.ReadAsync(buffer,0,buffer.Length).ConfigureAwait(false))>0){token.ThrowIfCancellationRequested();if(result.Length+n>maximum)throw new IOException("ComfyUI 适配器响应超过限制。");result.Append(buffer,0,n);}
         return result.ToString();
     }
+}
+
+internal sealed class ComfyConnectionException : IOException {
+    internal ComfyConnectionException(string message):base(message){}
 }
 
 public sealed partial class MainWindow {
