@@ -13,9 +13,9 @@
 * **[点击直接下载最新版：`Spectra-win-x64.zip`](https://github.com/L1nYux/Spectra/releases/latest/download/Spectra-win-x64.zip)**
 * [前往 Releases 页面查看全部版本与 SHA-256 校验值](https://github.com/L1nYux/Spectra/releases)
 
-## 本次源码更新
+## v1.1.1 更新
 
-以下功能可从仓库源码构建。上方下载链接指向已发布的便携包，包内功能以对应的发布说明为准。
+本次更新提供 Windows x64 CPU 便携包，可从上方链接下载。完整解压后运行 `Spectra.exe`，无需安装 Ollama。
 
 - **ComfyUI 任务面板**。本地、API 和 Gemini 提交的任务都可在「任务中心 → ComfyUI」查看。重启或切换设置后仍按任务原连接查询，支持查看失败详情、预览和审批后保存输出。排队取消共用回执，服务确认任务已开始运行时会继续轮询。
 - **连接诊断**。从主窗口「诊断」检查本地引擎、API、Gemini 桥接与 ComfyUI。可取消、重试并复制脱敏结果。API 默认查询模型列表，流式生成探测需要主动开启。

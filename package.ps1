@@ -108,7 +108,8 @@ Spectra · 光谱工作台  快速上手指南
 
 更多图文功能介绍请查看同目录下的 README.md。
 
-v1.1.0 新增 ComfyUI 连接与 Codex 任务实验接入，支持只读审查和审批后应用单文件改动。
+v1.1.1 新增 ComfyUI 任务面板与连接诊断，并改进联网回复中断恢复、Gemini 文件恢复和工程范围校验。
+在主窗口点击「诊断」检查连接，在「任务中心 → ComfyUI」查看已登记任务、预览和审批后保存输出。
 ComfyUI 用法见 docs/comfyui.md。
 Codex 实验功能需要支持 MXC 的 Windows 11、经过验收的 Codex 版本和 Spectra 私有登录。请查看控制台提示及 docs/codex-integration-architecture.md。
 "@
